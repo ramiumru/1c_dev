@@ -27,6 +27,9 @@ import safe_apply
 SCRIPTS = Path(__file__).resolve().parent
 PLAN = 'projects/demo/src/CommonModules/Demo/Ext/Module.bsl'
 SECRET = 'fixture-db-secret-42'
+REPO_ADDRESS = 'http://repo.invalid/demo_repo'
+REPO_USER = 'fixture-repo-user'
+REPO_SECRET = 'repo-"quoted"-secret-7'
 
 FAKE_V8 = r'''
 import os, sys, time, pathlib
@@ -92,7 +95,8 @@ class ApplyBatchTests(unittest.TestCase):
         report.write_text('## Изменённые файлы\n- ' + PLAN + '\n', encoding='utf-8')
         self.capture = self.root / 'v8-calls.txt'
         self.env = patch.dict(os.environ, {'PWSH': shutil.which('pwsh'), 'TEMP': str(self.root / 'tmp'),
-                                           'FAKE_V8_CAPTURE': str(self.capture), 'DEMO_DB_PASSWORD': SECRET})
+                                           'FAKE_V8_CAPTURE': str(self.capture), 'DEMO_DB_PASSWORD': SECRET,
+                                           'DEMO_REPO_USER': REPO_USER, 'DEMO_REPO_PASSWORD': REPO_SECRET})
         (self.root / 'tmp').mkdir()
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -180,8 +184,12 @@ class ApplyBatchTests(unittest.TestCase):
         self.assertEqual(self.stages(), [])
 
     # --- review of 56bc04d: whole-operation state, checked before lock-refresh ---------------
-    def _repo_profile(self):
-        self.db['repository'] = {'enabled': True, 'path': 'tcp://repo.invalid/demo', 'environment': 'dev'}
+    def _repo_profile(self, **extra):
+        # a complete, valid repository profile (the same one lock-refresh validates)
+        self.db['repository'] = dict({'enabled': True, 'path': REPO_ADDRESS, 'environment': 'dev',
+                                      'allow_write': True, 'binding_confirmed': True,
+                                      'username_env': 'DEMO_REPO_USER', 'password_mode': 'env',
+                                      'password_env': 'DEMO_REPO_PASSWORD'}, **extra)
         (self.root / '.v8-project.json').write_text(json.dumps({'databases': [self.db]}), encoding='utf-8')
 
     def _apply_repo(self, extra=(), **modes):
@@ -470,6 +478,65 @@ exit 0
         self.assertIn('resolution', runs['old1'])
         self.assertNotIn('resolution', runs['old2'])
         self.assertTrue(self.journal_file().exists())            # new runs go to the per-db file
+
+    # --- load into a repository-bound infobase gets the repository connection ----------------
+    def _argv(self):
+        import ast
+        return [ast.literal_eval(line) for line in self.stages()]
+
+    def test_load_receives_repository_connection_from_profile(self):
+        self._repo_profile()
+        code, output, refreshes = self._apply_repo()
+        self.assertEqual((code, len(refreshes)), (0, 1), output)
+        load, update = self._argv()
+        self.assertIn('/LoadConfigFromFiles', load)
+        i = load.index('/ConfigurationRepositoryF')
+        self.assertEqual(load[i + 1], REPO_ADDRESS)
+        self.assertIn('/ConfigurationRepositoryN' + REPO_USER, load)
+        self.assertIn('/ConfigurationRepositoryP' + REPO_SECRET, load)     # doubled quotes parsed back
+        self.assertLess(i, load.index('/LoadConfigFromFiles'))
+        self.assertFalse(any(a.startswith('/ConfigurationRepository') for a in update))  # update unchanged
+        for secret in (REPO_SECRET, REPO_SECRET.replace('"', '""'), REPO_USER, SECRET):
+            self.assertNotIn(secret, output)
+            self.assertNotIn(secret, self.journal_file().read_text(encoding='utf-8'))
+        self.assertIn('/ConfigurationRepositoryP"***"', output)
+        self.assertIn(REPO_ADDRESS, output)
+
+    def test_connection_failure_with_repository_parameters_still_blocks_update(self):
+        self._repo_profile()
+        code, output, _ = self._apply_repo(load='repo_conn')
+        self.assertEqual(code, 1, output)
+        calls = self._argv()
+        self.assertEqual(len(calls), 1)                       # db-update never started
+        self.assertIn('/ConfigurationRepositoryF', calls[0])
+        self.assertIn('repository connection failure', output)
+        self.assertNotIn(REPO_SECRET, output)
+        self.assertEqual(self.journal()['runs'][-1]['stages'][0]['outcome'], 'failed_after_launch')
+
+    def test_windows_user_env_credentials_reach_the_load(self):
+        import repository_support
+        self._repo_profile(credential_source='windows-user-env',
+                           username_env='DEMO_UE_USER', password_env='DEMO_UE_PASSWORD')
+        values = {'DEMO_UE_USER': 'ue-user', 'DEMO_UE_PASSWORD': 'ue-secret-9'}
+        with patch.object(repository_support, 'windows_user_environment', side_effect=values.get):
+            code, output, _ = self._apply_repo()
+        self.assertEqual(code, 0, output)
+        load = self._argv()[0]
+        self.assertIn('/ConfigurationRepositoryNue-user', load)
+        self.assertIn('/ConfigurationRepositoryPue-secret-9', load)
+        self.assertNotIn('ue-secret-9', output)
+
+    def test_invalid_repository_profile_stops_before_load(self):
+        self._repo_profile()
+        with patch.dict(os.environ, {'DEMO_REPO_PASSWORD': ''}):
+            code, output, refreshes = self._apply_repo()
+        self.assertEqual(code, 2, output)
+        self.assertEqual(self._argv(), [])                     # no platform start
+
+    def test_profile_without_repository_passes_no_repository_parameters(self):
+        code, output = self.apply()
+        self.assertEqual(code, 0, output)
+        self.assertFalse(any(a.startswith('/ConfigurationRepository') for call in self._argv() for a in call))
 
     def test_credentials_never_in_output_or_journal(self):
         for modes in ({}, {'load': 'repo_conn'}):
