@@ -180,6 +180,14 @@ def build_ps_args(db: dict, config_src: str, files_rel: list[str], is_update: bo
     return ps_args
 
 
+def repository_load_args(repo: dict) -> list[str]:
+    """db-load-xml arguments for the repository connection: address and env NAMES only."""
+    args = ["-RepositoryPath", str(repo["path"]), "-RepositoryUserEnv", str(repo["username_env"])]
+    if str(repo.get("password_mode", "env")).lower() == "env" and repo.get("password_env"):
+        args += ["-RepositoryPasswordEnv", str(repo["password_env"])]
+    return args
+
+
 def run_guard(task: str, db: str, config_src: str, files_rel: list[str], project_root: str,
               baseline: str = "unknown") -> int:
     """Запустить applier_guard.py для load-xml Partial."""
@@ -606,6 +614,17 @@ def _main(held: list) -> int:
         # Fallback: harness skills (for development)
         skills_dir = find_skills_dir(ROOT)
     ps_args_load = build_ps_args(db, config_src, files_rel, is_update=False)
+    if db.get("repository", {}).get("enabled"):
+        # The load into a repository-bound infobase gets the same validated repository profile as
+        # the lock-refresh (address + names of credential variables; windows-user-env values are
+        # refreshed into this process by profile()). Values never appear in arguments or output.
+        try:
+            from repository_support import profile as repository_profile
+            repo_db = repository_profile(project_root_path, db_id, "lock")
+        except (ValueError, OSError) as exc:
+            print(f"ERROR repository profile for load: {redact(str(exc))}", file=sys.stderr)
+            return 2
+        ps_args_load += repository_load_args(repo_db["repository"])
     STAGE_TIMEOUT_SECONDS = stage_budget("db-load-xml")
     if not STAGE_TIMEOUT_SECONDS:
         journal.skip("db-load-xml", "shell budget exhausted before start")

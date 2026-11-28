@@ -65,8 +65,14 @@ powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/db-load-xml.ps1" <пар�
 | `-AllExtensions` | нет | Загрузить все расширения |
 | `-Format <формат>` | нет | `Hierarchical` (по умолч.) / `Plain` |
 | `-UpdateDB` | нет | После загрузки сразу обновить конфигурацию БД (`/UpdateDBCfg`) |
+| `-RepositoryPath <адрес>` | нет | Адрес хранилища (`/ConfigurationRepositoryF`), только 1cv8 |
+| `-RepositoryUserEnv <имя>` | с `-RepositoryPath` | **Имя** переменной окружения с пользователем хранилища |
+| `-RepositoryPasswordEnv <имя>` | нет | **Имя** переменной окружения с паролем хранилища |
 
 > `*` — нужен либо `-InfoBasePath`, либо пара `-InfoBaseServer` + `-InfoBaseRef`
+
+> Параметры хранилища подставляет `safe_apply` из проверенного профиля lock-refresh; значения
+> в выводимой команде и логе маскируются (`***`).
 
 ### Режимы загрузки
 

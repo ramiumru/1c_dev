@@ -105,17 +105,42 @@ param(
     [string]$Format = "Hierarchical",
 
     [Parameter(Mandatory=$false)]
-    [switch]$StrictLog
+    [switch]$StrictLog,
+
+    # Configuration repository connection for a repository-bound infobase (names of
+    # environment variables, never values): /ConfigurationRepositoryF/N/P.
+    [Parameter(Mandatory=$false)]
+    [string]$RepositoryPath,
+
+    [Parameter(Mandatory=$false)]
+    [string]$RepositoryUserEnv,
+
+    [Parameter(Mandatory=$false)]
+    [string]$RepositoryPasswordEnv
 )
 
 $OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 function Protect-Secrets {
-    # Redact literal secret values from a display string (String.Replace is literal, not regex).
+    # The doubled-quote form is how a value appears inside 1C command-line quoting.
     param([string]$Text, [string[]]$Secrets)
-    foreach ($s in $Secrets) { if ($s) { $Text = $Text.Replace($s, '***') } }
-    return $Text
+    $forms = foreach ($secret in $Secrets) {
+        if ($secret) {
+            $secret
+            $secret.Replace('"', '""')
+        }
+    }
+    if (-not $forms) { return $Text }
+    # Match longer values first so masking a login cannot leave a password suffix behind.
+    $patterns = $forms | Sort-Object -Property Length -Descending | ForEach-Object { [regex]::Escape($_) }
+    return [regex]::Replace($Text, ($patterns -join '|'), '***')
+}
+
+function ConvertTo-QuotedText {
+    # 1C reads a doubled quote inside a quoted value as one quote.
+    param([string]$Value)
+    return '"' + $Value.Replace('"', '""') + '"'
 }
 
 function Get-ExitAnnotation {
@@ -252,11 +277,37 @@ if (-not $Password -and $PasswordEnv) {
     }
 }
 
+# --- Repository connection (repository-bound infobase) ---
+$RepositoryUser = $null; $RepositoryPassword = $null
+if ($RepositoryPath) {
+    if (-not $RepositoryUserEnv) {
+        Write-Host "Error: -RepositoryPath requires -RepositoryUserEnv" -ForegroundColor Red
+        exit 1
+    }
+    $RepositoryUser = [Environment]::GetEnvironmentVariable($RepositoryUserEnv)
+    if (-not $RepositoryUser) {
+        Write-Host "Error: environment variable '$RepositoryUserEnv' is not set or empty" -ForegroundColor Red
+        exit 1
+    }
+    if ($RepositoryPasswordEnv) {
+        $RepositoryPassword = [Environment]::GetEnvironmentVariable($RepositoryPasswordEnv)
+        if (-not $RepositoryPassword) {
+            Write-Host "Error: environment variable '$RepositoryPasswordEnv' is not set or empty" -ForegroundColor Red
+            exit 1
+        }
+    }
+}
+$script:AllSecrets = @($Password, $UserName, $RepositoryUser, $RepositoryPassword)
+
 # --- Temp dir ---
 $tempDir = Join-Path $env:TEMP "db_load_xml_$(Get-Random)"
 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
 try {
+    if ($engine -eq "ibcmd" -and $RepositoryPath) {
+        Write-Host "Error: repository connection parameters are not supported by ibcmd; use 1cv8 for a repository-bound infobase" -ForegroundColor Red
+        exit 1
+    }
     if ($engine -eq "ibcmd") {
         # --- ibcmd branch (file infobase only; hierarchical full-directory import) ---
         if ($Format -eq "Plain") {
@@ -322,6 +373,18 @@ try {
     if ($UserName) { $arguments += "/N`"$UserName`"" }
     if ($Password) { $arguments += "/P`"$Password`"" }
 
+    # Repository connection: real values go to $arguments only; $shownRepository is what is printed.
+    $shownRepository = @()
+    if ($RepositoryPath) {
+        $arguments += "/ConfigurationRepositoryF `"$RepositoryPath`""
+        $arguments += "/ConfigurationRepositoryN" + (ConvertTo-QuotedText $RepositoryUser)
+        $shownRepository += "/ConfigurationRepositoryF `"$RepositoryPath`"", '/ConfigurationRepositoryN"***"'
+        if ($RepositoryPassword) {
+            $arguments += "/ConfigurationRepositoryP" + (ConvertTo-QuotedText $RepositoryPassword)
+            $shownRepository += '/ConfigurationRepositoryP"***"'
+        }
+    }
+
     $arguments += "/LoadConfigFromFiles", "`"$ConfigDir`""
 
     if ($Mode -eq "Full") {
@@ -382,7 +445,12 @@ try {
     $arguments += "/DisableStartupDialogs"
 
     # --- Execute ---
-    Write-Host "Running: 1cv8.exe $(Protect-Secrets ($arguments -join ' ') @($Password, $UserName))"
+    $shownArguments = @($arguments | Where-Object { $_ -notmatch '^/ConfigurationRepository[FNP]' })
+    if ($shownRepository.Count -gt 0) {
+        $i = [Array]::IndexOf($shownArguments, '/LoadConfigFromFiles')
+        $shownArguments = @($shownArguments[0..($i - 1)]) + $shownRepository + @($shownArguments[$i..($shownArguments.Count - 1)])
+    }
+    Write-Host "Running: 1cv8.exe $(Protect-Secrets ($shownArguments -join ' ') $script:AllSecrets)"
     # Harness stage protocol: the platform is launched now
     if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }
     $process = Start-Process -FilePath $V8Path -ArgumentList $arguments -NoNewWindow -Wait -PassThru
@@ -414,7 +482,7 @@ try {
     }
     if ($repositoryFailures.Count -gt 0) {
         Write-Host "[error] /Out reports a configuration repository connection failure — STAGE NOT CONFIRMED:" -ForegroundColor Red
-        foreach ($f in $repositoryFailures) { Write-Host "  $f" -ForegroundColor Red }
+        foreach ($f in $repositoryFailures) { Write-Host "  $(Protect-Secrets $f $script:AllSecrets)" -ForegroundColor Red }
         if ($exitCode -eq 0) { $exitCode = 1 }
     }
     if ($exitCode -eq 0) {
@@ -465,7 +533,7 @@ try {
 
     if ($logContent) {
         Write-Host "--- Log ---"
-        Write-Host $logContent
+        Write-Host (Protect-Secrets $logContent $script:AllSecrets)
         Write-Host "--- End ---"
     }
 
@@ -473,7 +541,7 @@ try {
         $msg = "[warning] log contains $($silentFailures.Count) rejection(s) — platform loaded config but dropped properties/refs"
         if (-not $StrictLog) { $msg += " (pass -StrictLog to treat as error)" }
         Write-Host $msg -ForegroundColor Yellow
-        foreach ($f in $silentFailures) { Write-Host "  $f" -ForegroundColor Yellow }
+        foreach ($f in $silentFailures) { Write-Host "  $(Protect-Secrets $f $script:AllSecrets)" -ForegroundColor Yellow }
         if ($StrictLog -and $exitCode -eq 0) { $exitCode = 1 }
     }
 
