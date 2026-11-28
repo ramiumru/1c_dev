@@ -29,7 +29,8 @@ PLAN = 'projects/demo/src/CommonModules/Demo/Ext/Module.bsl'
 SECRET = 'fixture-db-secret-42'
 REPO_ADDRESS = 'http://repo.invalid/demo_repo'
 REPO_USER = 'fixture-repo-user'
-REPO_SECRET = 'repo-"quoted"-secret-7'
+REPO_SECRET_SUFFIX = '-"quoted"-secret-7'
+REPO_SECRET = REPO_USER + REPO_SECRET_SUFFIX
 
 FAKE_V8 = r'''
 import os, sys, time, pathlib
@@ -43,6 +44,10 @@ if mode == 'hang':
     time.sleep(30)
 lines = {'ok': [], 'repo_conn': ['Соединение с хранилищем конфигурации не установлено'],
          'nodump': [], 'hang': []}[mode]
+if mode == 'repo_conn' and '/ConfigurationRepositoryF' in args:
+    secret = next(a.removeprefix('/ConfigurationRepositoryP') for a in args
+                  if a.startswith('/ConfigurationRepositoryP'))
+    lines[0] += f': {secret}; {secret.replace(chr(34), chr(34) * 2)}'
 if val('/Out'):
     pathlib.Path(val('/Out')).write_text('\n'.join(lines), encoding='utf-8-sig')
 if val('/DumpResult') and mode != 'nodump':
@@ -511,6 +516,8 @@ exit 0
         self.assertIn('/ConfigurationRepositoryF', calls[0])
         self.assertIn('repository connection failure', output)
         self.assertNotIn(REPO_SECRET, output)
+        self.assertNotIn(REPO_SECRET_SUFFIX, output)
+        self.assertNotIn(REPO_SECRET_SUFFIX.replace('"', '""'), output)
         self.assertEqual(self.journal()['runs'][-1]['stages'][0]['outcome'], 'failed_after_launch')
 
     def test_windows_user_env_credentials_reach_the_load(self):

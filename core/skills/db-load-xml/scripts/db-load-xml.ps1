@@ -123,11 +123,18 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 function Protect-Secrets {
-    # Redact literal secret values from a display string (String.Replace is literal, not regex).
     # The doubled-quote form is how a value appears inside 1C command-line quoting.
     param([string]$Text, [string[]]$Secrets)
-    foreach ($s in $Secrets) { if ($s) { $Text = $Text.Replace($s.Replace('"', '""'), '***').Replace($s, '***') } }
-    return $Text
+    $forms = foreach ($secret in $Secrets) {
+        if ($secret) {
+            $secret
+            $secret.Replace('"', '""')
+        }
+    }
+    if (-not $forms) { return $Text }
+    # Match longer values first so masking a login cannot leave a password suffix behind.
+    $patterns = $forms | Sort-Object -Property Length -Descending | ForEach-Object { [regex]::Escape($_) }
+    return [regex]::Replace($Text, ($patterns -join '|'), '***')
 }
 
 function ConvertTo-QuotedText {
