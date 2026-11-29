@@ -30,7 +30,8 @@ MUTEX_WAIT_SECONDS = 30            # critical sections are file updates only, ne
 # 'running' = queued background request, 'started' = foreground request before launch,
 # 'launched' = platform invocation allowed/started; everything else is terminal.
 ACTIVE_STATES = {'running', 'started', 'launched'}
-TERMINAL_STATES = {'succeeded', 'no_changes', 'unverified', 'rebase_required', 'not_started', 'reconciled'}
+TERMINAL_STATES = {'succeeded', 'no_changes', 'unverified', 'rebase_required', 'not_started', 'reconciled',
+                   'released'}  # released: a confirm-applied database hold that ended normally
 # exit codes of --wait
 WAIT_DONE, WAIT_FAILED, WAIT_RUNNING, WAIT_STALE = 0, 1, 3, 4
 
@@ -602,7 +603,28 @@ def wait_receipt(root, receipt_path, max_wait=WAIT_LIMIT_SECONDS, poll=5):
                 report = path.parent / 'report.txt'
                 if report.is_file() and state == 'succeeded':
                     print(f'repository: report={report}')
-                return WAIT_DONE if state in {'succeeded', 'no_changes'} else WAIT_FAILED
+                return WAIT_DONE if state in {'succeeded', 'no_changes', 'released'} else WAIT_FAILED
+            if entry.get('operation') == 'confirm-applied' and state in {'holding', 'outcome_unknown'}:
+                if state == 'outcome_unknown':
+                    print(f"repository: state=outcome_unknown — {entry.get('diagnostic')}. The database stays locked: "
+                          "ask the user to confirm that no 1cv8 Designer for this base is alive, then --reconcile.",
+                          file=sys.stderr)
+                    return WAIT_STALE
+                try:
+                    with _runner_liveness(path.parent):
+                        dead = True
+                except ValueError:
+                    dead = False
+                holder = _read_lock(entry.get('lock_file') or _db_lock_path(root, entry.get('db', '')))
+                if dead and read_json(path).get('state') == 'holding' and not (holder and holder.get('receipt') == str(path)):
+                    print('repository: state=not_held — the confirm-applied process stopped before taking the '
+                          'database; nothing is held by this record', file=sys.stderr)
+                    return WAIT_FAILED
+                if dead and read_json(path).get('state') == 'holding':
+                    print('repository: state=stale — the confirm-applied process holding the database has stopped. '
+                          'The database stays locked: ask the user to confirm that no 1cv8 Designer for this base '
+                          'is alive, then --reconcile.', file=sys.stderr)
+                    return WAIT_STALE
             if _deadline_passed(entry):
                 print('repository: state=stale — deadline passed without a result. The database stays locked: '
                       'ask the user to confirm that neither 1cv8 nor the safe_repository.py runner is alive, '
@@ -653,8 +675,14 @@ class database_hold:
     """Ownership of the database for a non-repository step that must not interleave with
     repository operations (safe_apply --confirm-applied: from the capture check until apply.json
     and the journal resolution are written). Same owner-lock protocol as execute(): while held,
-    lock/unlock/commit/diff on this database refuse as busy. A hold record (receipt.json) and its
-    liveness lock make a dead holder reconcilable with --reconcile like any other run."""
+    lock/unlock/commit/diff on this database refuse as busy.
+
+    Crash safety: the hold record (receipt.json with the token) is written BEFORE the owner lock,
+    both inside the database mutex. A failed or interrupted record write leaves no lock (the
+    database stays free); a process that stops after the lock leaves a record whose token
+    matches the lock, and its liveness lock is gone, so --reconcile <receipt> releases it.
+    keep(): the protected step's outcome is unknown (a Designer may still run) — __exit__ then
+    keeps the lock and marks the record outcome_unknown until --reconcile."""
 
     def __init__(self, root, db_id, task, purpose):
         self.root = Path(root).resolve()
@@ -667,6 +695,10 @@ class database_hold:
         self.purpose = purpose
         self.token = None
         self.alive = None
+        self.kept = None
+
+    def keep(self, reason):
+        self.kept = reason
 
     def __enter__(self):
         self.log.mkdir(parents=True)
@@ -674,10 +706,21 @@ class database_hold:
         self.alive.__enter__()
         try:
             with _DbMutex(self.lock_path):
-                self.token = _acquire_owner(self.lock_path, self.db_id, self.receipt_file, 'confirm-applied', 'foreground')
+                holder = _read_lock(self.lock_path)
+                if holder is not None:
+                    raise _busy_error(holder)
+                token = uuid.uuid4().hex
+                # 1. the record that --reconcile needs, 2. only then the lock that makes the base busy
                 _write_json(self.receipt_file, {'operation': 'confirm-applied', 'db': self.db_id, 'purpose': self.purpose,
-                                                'state': 'started', 'started_at': _now(), 'lock_token': self.token,
-                                                'lock_file': str(self.lock_path), 'automatic_retry_allowed': False})
+                                                'state': 'holding', 'started_at': _now(), 'lock_token': token,
+                                                'lock_file': str(self.lock_path), 'pid': os.getpid(),
+                                                'automatic_retry_allowed': False})
+                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                    json.dump({'db': self.db_id, 'receipt': str(self.receipt_file), 'token': token,
+                               'operation': 'confirm-applied', 'mode': 'foreground', 'created_at': _now(),
+                               'pid': os.getpid()}, fh, ensure_ascii=False)
+                self.token = token
         except BaseException:
             self.alive.__exit__(None, None, None)
             raise
@@ -687,9 +730,13 @@ class database_hold:
         try:
             with _DbMutex(self.lock_path):
                 entry = read_json(self.receipt_file)
-                entry.update(state='finished', finished_at=_now())
-                _write_json(self.receipt_file, entry)
-                _release_owner(self.lock_path, self.receipt_file, self.token)
+                if self.kept:
+                    entry.update(state='outcome_unknown', outcome_known=False, diagnostic=self.kept, finished_at=_now())
+                    _write_json(self.receipt_file, entry)  # the lock stays: --reconcile after the operator check
+                else:
+                    entry.update(state='released', finished_at=_now())
+                    _write_json(self.receipt_file, entry)
+                    _release_owner(self.lock_path, self.receipt_file, self.token)
         finally:
             self.alive.__exit__(None, None, None)
         return False

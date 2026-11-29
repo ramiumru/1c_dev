@@ -551,13 +551,13 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
         return block(redact(str(exc)))
     try:
         return _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
-                             plan_files, files_rel, skills_dir, block)
+                             plan_files, files_rel, skills_dir, block, hold)
     finally:
         hold.__exit__(None, None, None)
 
 
 def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
-                  plan_files, files_rel, skills_dir, block) -> int:
+                  plan_files, files_rel, skills_dir, block, hold) -> int:
     global STAGE_TIMEOUT_SECONDS
     # 4. profile, scope and capture
     try:
@@ -609,6 +609,16 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
     journal._save()
     code = run_skill(VERIFY_SKILL, verify_args, skills_dir)
     attempt.update(finished_at=_utc_now(), exit=code, signal=LAST_STAGE_SIGNAL)
+    if code == STAGE_TIMEOUT_EXIT:
+        # PowerShell was killed; the Designer it started may still be alive: keep the database held
+        hold.keep(f"point dump of run {run.get('run_id')} timed out after {STAGE_TIMEOUT_SECONDS} s; "
+                  "a 1cv8 Designer may still be running")
+        attempt["state"] = "unknown"
+        attempt["hold"] = str(hold.receipt_file.relative_to(root)).replace("\\", "/")
+        journal._save()
+        return block("точечная выгрузка не завершилась за отведённое время; 1cv8 мог остаться. База "
+                     "остаётся занятой: убедитесь, что Designer по этой базе не работает, затем "
+                     f"python scripts/safe_repository.py --reconcile {hold.receipt_file} --reason \"<что проверено>\"")
     rows = compare_verified_files(snap_norm, config_src, evidence, files_rel)
     report = {}
     try:
@@ -626,8 +636,6 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
             if not r["equal"]:
                 print(f"  {r['file']}: не совпадает с исходником в основной конфигурации"
                       f"{' (нет в выгрузке)' if r['main'] is None else ''}", file=sys.stderr)
-        if code == STAGE_TIMEOUT_EXIT:
-            return block("проверка не завершилась за отведённое время (процесс 1cv8 мог остаться; ИБ не менялась)")
         if LAST_STAGE_SIGNAL == "ack":
             return block(f"проверка отказала до запуска платформы (exit {code})")
         return block("фактическое состояние не подтверждено: каждый файл задачи в основной конфигурации "
