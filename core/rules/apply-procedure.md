@@ -150,8 +150,18 @@ python scripts/safe_apply.py --task <TASK-ID> --db <id> --confirm-applied
 2. незавершённый прогон один, последний в журнале этой задачи и этой базы; прогоны других
    задач и общий старый журнал не подтверждаются;
 3. загрузка прогона — `succeeded` (exit 0 + `platform-started` + `/DumpResult`);
+3a. установленный `db-verify-applied.ps1` содержит маркер
+   `HARNESS_VERIFY_PROTOCOL: main-config-point-dump/1`; без него (например, скрипт из `c204304`
+   с `/DumpDBCfg` и временной ИБ, хотя он и говорит `HARNESS_STAGE_PROTOCOL: 1`) — отказ,
+   PowerShell не запускается;
 4. guard `--op verify-loaded`: spec, review, scope_hash, окружение, baseline, файлы плана —
    как для загрузки; backup-гейт не применяется (ИБ не меняется);
+4a. база занимается для операций с хранилищем (`safe_repository.database_hold`: тот же
+   owner-lock `logs/repository-locks/`, запись `pilot-control/<TASK>/repository-holds/<время>/
+   receipt.json`) — от проверки захвата до записи `apply.json` и `resolution`. Пока она занята,
+   `lock`/`unlock`/`commit`/`diff` по этой базе отказывают как busy; если база уже занята
+   операцией с хранилищем — отказ confirm-applied. Блокировка снимается при любом исходе; если
+   процесс умер — `--reconcile <receipt>` как для любого прогона;
 5. снимок: файлы source/spec/06/review читаются один раз (хеш как есть и без BOM/CRLF);
    профиль (`repository_support.profile`, fingerprint), файлы, объекты и хеши снимка
    совпадают со `scope`, записанным прогоном при старте. Прогон, записанный

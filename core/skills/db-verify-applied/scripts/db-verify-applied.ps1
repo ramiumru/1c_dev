@@ -36,6 +36,8 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 # HARNESS_STAGE_PROTOCOL: 1
+# HARNESS_VERIFY_PROTOCOL: main-config-point-dump/1
+# (only the process check and one /DumpConfigToFiles -listFile of the main configuration)
 if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'ack') }
 
 function Protect-Secrets {
@@ -93,9 +95,12 @@ function Get-ProcessTable {
     }
     return @(Get-Process | ForEach-Object {
         $parent = 0; try { if ($_.Parent) { $parent = $_.Parent.Id } } catch { }
-        [pscustomobject]@{ Id = $_.Id; Parent = $parent; Name = $_.ProcessName; CommandLine = $_.CommandLine } })
+        # Linux: an exited, not yet reaped child (zombie) has no command line and runs nothing
+        $zombie = $false
+        try { $st = [System.IO.File]::ReadAllText("/proc/$($_.Id)/stat"); $zombie = $st.Substring($st.LastIndexOf(')') + 2, 1) -eq 'Z' } catch { }
+        [pscustomobject]@{ Id = $_.Id; Parent = $parent; Name = $_.ProcessName; CommandLine = $_.CommandLine; Zombie = $zombie } })
 }
-$table = Get-ProcessTable
+$table = @(Get-ProcessTable | Where-Object { -not $_.Zombie })
 if (-not $table -or -not ($table | Where-Object { $_.CommandLine })) {
     Fail-BeforeLaunch 'process command lines are not readable on this machine: cannot prove the previous process has finished' 5
 }

@@ -538,6 +538,137 @@ function Get-CimInstance {
             code, output = self.confirm()
         self.assertEqual(code, 0, output)
 
+    # --- review of cfff275: P1 compatibility marker of the point-dump check -----------------------
+    def test_verify_skill_of_c204304_in_the_project_is_not_started(self):
+        self._infobase_state()
+        self._interrupted_run()
+        installed = self.root / '.kilo/skills' / safe_apply.VERIFY_SKILL / 'scripts' / f'{safe_apply.VERIFY_SKILL}.ps1'
+        shutil.copyfile(SCRIPTS / 'test_fixtures' / 'db-verify-applied.c204304.ps1', installed)
+        text = installed.read_text(encoding='utf-8-sig')
+        self.assertIn(safe_apply.STAGE_PROTOCOL_TOKEN, text)      # speaks the stage protocol ...
+        self.assertIn('/DumpDBCfg', text)                         # ... but is the full-DB check
+        with patch.object(safe_apply, 'run_skill') as run_skill:
+            code, output = self.confirm()
+        run_skill.assert_not_called()                             # PowerShell never started
+        self.assertBlocked(code, output, 'не поддерживает точечную сверку')
+        self.assertEqual(self.calls(), [])
+        self.assertNotIn('verifications', self.journal_run())
+        self.assertIsNone(__import__('safe_repository').db_lock_holder(self.root, 'demo-test'))
+
+    def test_shipped_verify_skill_is_the_point_dump_one(self):
+        text = _skill_source(safe_apply.VERIFY_SKILL).read_text(encoding='utf-8-sig')
+        self.assertIn(safe_apply.VERIFY_PROTOCOL_TOKEN, text)
+        self.assertIn(safe_apply.STAGE_PROTOCOL_TOKEN, text)
+        steps = [l for l in text.splitlines() if "Invoke-Step '" in l]
+        self.assertEqual(len(steps), 1, steps)
+        self.assertIn("'/DumpConfigToFiles'", steps[0])
+        self.assertIn("$tail = @('-listFile'", text)
+        for forbidden in ('/DumpDBCfg', 'CREATEINFOBASE', '/UseTemplate', '/LoadConfigFromFiles', '/UpdateDBCfg', '/DumpCfg', '/DumpIB'):
+            self.assertNotIn(forbidden, text)
+        # and at run time: exactly one platform call, a -listFile point dump
+        self._infobase_state()
+        self._interrupted_run()
+        code, output = self.confirm()
+        self.assertEqual(code, 0, output)
+        self.assertMainConfigurationOnly(self.calls())
+
+    # --- review of cfff275: P2 confirm-applied vs repository operations on the same database -----
+    def _unlock_via_entry_point(self):
+        import safe_repository
+        argv = ['safe_repository.py', '--project-root', str(self.root), '--db', 'demo-test', '--operation', 'unlock',
+                '--objects', ','.join(OBJECTS), '--task', TASK, '--intent', 'release']
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', argv), redirect_stdout(out), redirect_stderr(err):
+            code = safe_repository.main()
+        return code, out.getvalue() + err.getvalue()
+
+    def _holds(self):
+        return sorted((self.root / 'pilot-control' / TASK / 'repository-holds').glob('*/receipt.json'))
+
+    def _repository_receipts(self):
+        return sorted((self.root / 'pilot-control' / TASK / 'repository').glob('*/receipt.json'))
+
+    def test_parallel_unlock_cannot_pass_before_evidence_and_resolution(self):
+        import safe_repository
+        self._infobase_state()
+        self._interrupted_run()
+        receipts = self._repository_receipts()
+        seen = {}
+        original = repository_support.record_apply
+
+        def unlock_then_record(*a, **k):
+            # capture already checked, apply.json and resolution not written yet
+            seen['unlock'] = self._unlock_via_entry_point()
+            seen['holder'] = safe_repository.db_lock_holder(self.root, 'demo-test')
+            return original(*a, **k)
+        with patch.object(repository_support, 'record_apply', side_effect=unlock_then_record):
+            code, output = self.confirm()
+        self.assertEqual(code, 0, output)
+        unlock_code, unlock_output = seen['unlock']
+        self.assertEqual(unlock_code, 2, unlock_output)
+        self.assertIn('database is busy', unlock_output)
+        self.assertEqual(seen['holder']['operation'], 'confirm-applied')
+        self.assertEqual(self._repository_receipts(), receipts)          # unlock never started
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))   # released after success
+        self.assertEqual(json.loads(self._holds()[-1].read_text(encoding='utf-8'))['state'], 'finished')
+        self.assertEqual(self.journal_run()['resolution']['method'], safe_apply.CONFIRM_METHOD)
+
+    def test_hold_is_released_on_every_refusal(self):
+        import safe_repository
+        for name, setup, text in (
+                ('mismatch', lambda: self._infobase_state(main=False, db=True), 'основной конфигурации'),
+                ('released capture', lambda: (self._infobase_state(), self._receipt(
+                    '20261102T000000000000Z-0002', {'operation': 'unlock', 'state': 'succeeded',
+                                                    'objects': OBJECTS, 'result': {'unlocked': OBJECTS}})),
+                 'not held by this task')):
+            with self.subTest(name):
+                self.tearDown_state()
+                setup()
+                self._interrupted_run()
+                code, output = self.confirm()
+                self.assertBlocked(code, output, text)
+                self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+                self.assertEqual(json.loads(self._holds()[-1].read_text(encoding='utf-8'))['state'], 'finished')
+
+    def tearDown_state(self):
+        for path in (self.ib / '.fake-main', self.ib / '.fake-db', self.root / 'pilot-control' / TASK / 'apply-verify'):
+            shutil.rmtree(path, ignore_errors=True)
+        for path in self.root.glob('pilot-control/*/apply-run*.json'):
+            path.unlink()
+        for path in self._repository_receipts():
+            if path.parent.name.startswith('20261102'):
+                shutil.rmtree(path.parent)
+
+    def test_running_repository_operation_blocks_confirm_and_keeps_its_lock(self):
+        import safe_repository
+        self._infobase_state()
+        self._interrupted_run()
+        other = safe_repository.database_hold(self.root, 'demo-test', TASK, 'fixture: a running repository operation')
+        other.__enter__()
+        self.addCleanup(other.__exit__, None, None, None)
+        code, output = self.confirm()
+        self.assertBlocked(code, output, 'database is busy')
+        self.assertEqual(safe_repository.db_lock_holder(self.root, 'demo-test')['token'], other.token)
+
+    def test_exited_unreaped_1cv8_is_not_a_live_process(self):
+        # Linux: a killed runner leaves its 1cv8 child as a zombie (no command line) until reaped
+        import subprocess
+        self._infobase_state()
+        self._interrupted_run()
+        fake = self.root / 'Program Files/1cv8/8.3.27.1111/bin/1cv8'
+        parent = subprocess.Popen([sys.executable, '-c',
+                                   'import subprocess, sys, time; subprocess.Popen([sys.argv[1]], stderr=subprocess.DEVNULL); time.sleep(30)',
+                                   str(fake)])
+        self.addCleanup(parent.wait)
+        self.addCleanup(parent.kill)
+        end = time.monotonic() + 10
+        while time.monotonic() < end and not any(
+                (p / 'stat').read_text().split(') ')[-1].startswith('Z') and (p / 'comm').read_text().strip() == '1cv8'
+                for p in Path('/proc').glob('[0-9]*') if (p / 'stat').exists()):
+            time.sleep(0.1)
+        code, output = self.confirm()
+        self.assertEqual(code, 0, output)
+
     def test_nothing_to_confirm(self):
         code, output = self.confirm()
         self.assertEqual(code, 2, output)

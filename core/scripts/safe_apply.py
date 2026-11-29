@@ -390,6 +390,10 @@ class ApplyJournal:
 # configuration in which every task file equals the verified source snapshot. No
 # LoadConfigFromFiles / UpdateDBCfg, no backup, no DumpDBCfg / CF / DT, no temporary infobase.
 CONFIRM_METHOD = "main-configuration-verified-after-interrupted-apply"
+# Separate compatibility marker of the point-dump check: an installed db-verify-applied.ps1 from an
+# earlier Harness also speaks HARNESS_STAGE_PROTOCOL: 1 but runs DumpDBCfg / a temporary
+# infobase; without this marker --confirm-applied does not start PowerShell at all.
+VERIFY_PROTOCOL_TOKEN = "HARNESS_VERIFY_PROTOCOL: main-config-point-dump/1"
 VERIFY_SKILL = "db-verify-applied"
 SCOPE_SERVICE_FILES = ("ConfigDumpInfo.xml", "VERSION")
 
@@ -522,13 +526,42 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
             return block(f"файл плана отсутствует: {p}")
     files_rel = (normalize_files_for_powershell(config_src, plan_files) if normalize_files_for_powershell
                  else normalize_files(config_src, plan_files))
+    # 2a. the installed verification skill must be the point-dump one
+    skills_dir = find_skills_dir(root)
+    if not skills_dir.is_dir():
+        skills_dir = find_skills_dir(ROOT)
+    verify_script = skills_dir / VERIFY_SKILL / "scripts" / f"{VERIFY_SKILL}.ps1"
+    try:
+        compatible = VERIFY_PROTOCOL_TOKEN in verify_script.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        compatible = False
+    if not compatible:
+        return block(f"навык {verify_script} не поддерживает точечную сверку ({VERIFY_PROTOCOL_TOKEN}) — "
+                     "обновите Harness; PowerShell не запускался")
     # 3. spec, review and the rest of the guard
     if run_guard(task, db_id, config_src, files_rel, str(root), baseline=str(args.baseline), op="verify-loaded") != 0:
         return block("guard не пройден (spec/review/scope/окружение)")
+    # 4..8 hold the database against repository operations: a parallel unlock/commit cannot pass
+    # between the capture check and the evidence/resolution written below
+    from safe_repository import database_hold
+    hold = database_hold(root, db_id, task, f"confirm-applied run {run.get('run_id')}")
+    try:
+        hold.__enter__()
+    except (ValueError, OSError) as exc:
+        return block(redact(str(exc)))
+    try:
+        return _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
+                             plan_files, files_rel, skills_dir, block)
+    finally:
+        hold.__exit__(None, None, None)
+
+
+def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
+                  plan_files, files_rel, skills_dir, block) -> int:
+    global STAGE_TIMEOUT_SECONDS
     # 4. profile, scope and capture
     try:
         from repository_support import profile as repository_profile, required_objects, confirmed_lock_basis, fingerprint
-        from safe_repository import db_lock_holder
         repo_db = repository_profile(root, db_id, "commit")
         # the snapshot that the platform check is compared with and that apply.json records
         snap_raw, snap_norm = read_snapshot(root, scope_paths(task, plan_files))
@@ -551,18 +584,12 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
             if not set(current["objects"]) <= set(legacy["objects"]):
                 return block("объекты задачи шире объектов lock-refresh прерванного прогона")
         lock_basis = confirmed_lock_basis(root, task, repo_db, current["objects"])
-        holder = db_lock_holder(root, db_id)
-        if holder:
-            return block("по базе выполняется операция с хранилищем: " + str(holder.get("receipt", "")))
     except (ValueError, OSError) as exc:
         return block(redact(str(exc)))
     if args.dry_run:
         print("=== safe_apply: --dry-run — проверки confirm-applied пройдены, платформа не запускалась ===")
         return 0
     # 5. actual state of the infobase (read-only platform steps)
-    skills_dir = find_skills_dir(root)
-    if not skills_dir.is_dir():
-        skills_dir = find_skills_dir(ROOT)
     from datetime import datetime, timezone
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     evidence = root / "pilot-control" / task / "apply-verify" / f"{run.get('run_id')}-{stamp}"

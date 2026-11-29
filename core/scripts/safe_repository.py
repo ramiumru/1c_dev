@@ -649,6 +649,52 @@ def reconcile(root, receipt_path, reason):
     return 0
 
 
+class database_hold:
+    """Ownership of the database for a non-repository step that must not interleave with
+    repository operations (safe_apply --confirm-applied: from the capture check until apply.json
+    and the journal resolution are written). Same owner-lock protocol as execute(): while held,
+    lock/unlock/commit/diff on this database refuse as busy. A hold record (receipt.json) and its
+    liveness lock make a dead holder reconcilable with --reconcile like any other run."""
+
+    def __init__(self, root, db_id, task, purpose):
+        self.root = Path(root).resolve()
+        self.db_id = db_id
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '-' + uuid.uuid4().hex[:8]
+        receipt_root(self.root, task)  # TASK-ID format
+        self.log = self.root / 'pilot-control' / task / 'repository-holds' / stamp
+        self.receipt_file = self.log / 'receipt.json'
+        self.lock_path = _db_lock_path(self.root, db_id)
+        self.purpose = purpose
+        self.token = None
+        self.alive = None
+
+    def __enter__(self):
+        self.log.mkdir(parents=True)
+        self.alive = _runner_liveness(self.log)
+        self.alive.__enter__()
+        try:
+            with _DbMutex(self.lock_path):
+                self.token = _acquire_owner(self.lock_path, self.db_id, self.receipt_file, 'confirm-applied', 'foreground')
+                _write_json(self.receipt_file, {'operation': 'confirm-applied', 'db': self.db_id, 'purpose': self.purpose,
+                                                'state': 'started', 'started_at': _now(), 'lock_token': self.token,
+                                                'lock_file': str(self.lock_path), 'automatic_retry_allowed': False})
+        except BaseException:
+            self.alive.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            with _DbMutex(self.lock_path):
+                entry = read_json(self.receipt_file)
+                entry.update(state='finished', finished_at=_now())
+                _write_json(self.receipt_file, entry)
+                _release_owner(self.lock_path, self.receipt_file, self.token)
+        finally:
+            self.alive.__exit__(None, None, None)
+        return False
+
+
 def before_apply(root, db_id, task, files, config_src, dry_run):
     config = read_json(Path(root) / '.v8-project.json')
     matches = [d for d in config.get('databases', []) if d.get('id') == db_id]
