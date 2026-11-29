@@ -343,9 +343,11 @@ class ApplyJournal:
             run["resolution"] = {"at": _utc_now(), "reason": reason, "resolved_from_task": by_task}
         self._save()
 
-    def begin_run(self) -> None:
+    def begin_run(self, scope: dict = None) -> None:
         import uuid
         self.run = {"run_id": uuid.uuid4().hex[:12], "db": self.db_id, "started_at": _utc_now(), "stages": []}
+        if scope:
+            self.run["scope"] = scope  # what this run applies: profile, files, objects, file hashes
         self.data.setdefault("runs", []).append(self.run)
         self._save()
 
@@ -378,6 +380,238 @@ class ApplyJournal:
         self.stage["outcome"] = outcome
         self._save()
         return outcome
+
+
+# --- Confirmation of an already applied change after an interrupted run --------------------
+# A run whose load is confirmed but whose update outcome is unknown (shell killed, timeout,
+# budget) may still have applied the change. --confirm-applied closes such a run only after a
+# read-only check of the ACTUAL infobase: the task's files are dumped from the main
+# configuration and from the database configuration (DumpDBCfg -> temporary file IB) and every
+# one must equal the source. LoadConfigFromFiles / UpdateDBCfg are never repeated here.
+VERIFY_SKILL = "db-verify-applied"
+SCOPE_SERVICE_FILES = ("ConfigDumpInfo.xml", "VERSION")
+
+
+def scope_paths(task: str, plan_files: list[str]) -> list[str]:
+    return list(plan_files) + [f"specs/{task}/03_solution_spec.md", f"specs/{task}/06_change_report.md",
+                               f"pilot-control/{task}/review.md"]
+
+
+def scope_hashes(root: Path, paths: list[str]) -> dict:
+    import hashlib
+    result = {}
+    for rel in paths:
+        path = (root / rel)
+        result[rel] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    return result
+
+
+def run_scope(root: Path, task: str, repo_db: dict, config_src: str, plan_files: list[str]) -> dict:
+    from repository_support import fingerprint, required_objects
+    return {"profile_hash": fingerprint(repo_db), "files": sorted(plan_files),
+            "objects": required_objects(config_src, plan_files),
+            "file_hashes": scope_hashes(root, scope_paths(task, plan_files))}
+
+
+def normalized_text_hash(path: Path):
+    """Content hash that ignores a UTF-8 BOM and CRLF/LF: the platform writes both its own way."""
+    import hashlib
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def compare_verified_files(source_root: Path, evidence: Path, files_rel: list[str]) -> list[dict]:
+    rows = []
+    for rel in files_rel:
+        if Path(rel).name in SCOPE_SERVICE_FILES:
+            rows.append({"file": rel, "skipped": "service file, not part of a partial load"})
+            continue
+        row = {"file": rel, "source": normalized_text_hash(source_root / rel),
+               "main": normalized_text_hash(evidence / "main" / rel),
+               "db": normalized_text_hash(evidence / "db" / rel)}
+        row["equal"] = bool(row["source"]) and row["source"] == row["main"] == row["db"]
+        rows.append(row)
+    return rows
+
+
+def legacy_scope(root: Path, task: str, run: dict, repo_db: dict, objects: list[str]):
+    """Runs recorded before scope recording: the lock-refresh receipt written by the same safe_apply
+    call right before the run is the record of its profile and objects."""
+    from repository_support import receipt_root, read_json
+    best = None
+    for path in sorted(receipt_root(root, task).glob("*/receipt.json")):
+        try:
+            entry = read_json(path)
+        except (OSError, ValueError):
+            continue
+        if entry.get("operation") == "lock" and entry.get("lock_kind") == "refresh" \
+                and entry.get("state") == "succeeded" and str(entry.get("started_at", "")) <= str(run.get("started_at", "")):
+            best = (path, entry)
+    if best is None:
+        raise ValueError("прогон записан без scope, и перед ним нет подтверждённого lock-refresh этой задачи")
+    path, entry = best
+    return {"profile_hash": entry.get("profile_hash"), "objects": entry.get("objects", []),
+            "basis": str(path.relative_to(root)).replace("\\", "/")}
+
+
+def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str, journal, pending, args,
+                    stage_budget) -> int:
+    global STAGE_TIMEOUT_SECONDS
+
+    def block(msg: str) -> int:
+        print(f"ERROR confirm-applied: {msg}. Подтверждение не записано; помещение остаётся заблокированным.",
+              file=sys.stderr)
+        return UNRESOLVED_EXIT
+
+    if args.resolve_unknown_outcome:
+        print("ERROR: --confirm-applied и --resolve-unknown-outcome несовместимы", file=sys.stderr)
+        return 2
+    if not db.get("repository", {}).get("enabled"):
+        print("ERROR: --confirm-applied — только для ИБ с хранилищем (продолжение diff → помещение); "
+              "для остальных — --resolve-unknown-outcome и повторный apply", file=sys.stderr)
+        return 2
+    if not pending:
+        print(f"ERROR: по базе '{db_id}' нет незавершённого apply — подтверждать нечего", file=sys.stderr)
+        return 2
+    # 1. the unfinished run belongs to this task and this database, and is the only one
+    for j, run, why in pending:
+        if j is None or j.legacy or j.path != journal.path:
+            return block(f"незавершённый apply задачи {run.get('task')} (run {run.get('run_id')}): {why} — "
+                         "это не прогон этой задачи по этой базе")
+    run_ids = {run.get("run_id") for _j, run, _w in pending}
+    runs = journal.data.get("runs", [])
+    if len(run_ids) != 1 or not runs or runs[-1].get("run_id") not in run_ids:
+        return block("незавершённых прогонов несколько или незавершённый прогон не последний в журнале")
+    run = runs[-1]
+    stages = {st.get("name"): st for st in run.get("stages", [])}
+    load = stages.get("db-load-xml")
+    if not load or load.get("outcome") != "succeeded":
+        state = load.get("outcome") if load else "не запускалась"
+        return block(f"загрузка прогона {run.get('run_id')} не подтверждена ({state}): основная конфигурация "
+                     "могла не получить правку")
+    # 2. sources of the task
+    plan_files = read_change_report_files(root / "specs", task, config_src, root)
+    if not plan_files:
+        return block(f"не найдены файлы в 06_change_report.md задачи {task}")
+    for p in plan_files:
+        if not (root / p).is_file():
+            return block(f"файл плана отсутствует: {p}")
+    files_rel = (normalize_files_for_powershell(config_src, plan_files) if normalize_files_for_powershell
+                 else normalize_files(config_src, plan_files))
+    # 3. spec, review and the rest of the guard
+    if run_guard(task, db_id, config_src, files_rel, str(root), baseline=str(args.baseline)) != 0:
+        return block("guard не пройден (spec/review/scope/окружение)")
+    # 4. profile, scope and capture
+    try:
+        from repository_support import profile as repository_profile, required_objects, confirmed_lock_basis
+        from safe_repository import db_lock_holder
+        repo_db = repository_profile(root, db_id, "commit")
+        current = run_scope(root, task, repo_db, config_src, plan_files)
+        recorded = run.get("scope")
+        if recorded:
+            basis = "scope записан прогоном"
+            if recorded.get("profile_hash") != current["profile_hash"]:
+                return block("профиль базы/хранилища отличается от профиля прерванного прогона")
+            if recorded.get("files") != current["files"] or recorded.get("objects") != current["objects"]:
+                return block("состав файлов/объектов задачи отличается от прерванного прогона")
+            changed = sorted(k for k in current["file_hashes"] if current["file_hashes"][k] != recorded.get("file_hashes", {}).get(k))
+            if changed:
+                return block("после прерванного прогона изменены: " + ", ".join(changed))
+        else:
+            legacy = legacy_scope(root, task, run, repo_db, current["objects"])
+            basis = f"прогон без scope; профиль и объекты — по lock-refresh {legacy['basis']}"
+            if legacy["profile_hash"] != current["profile_hash"]:
+                return block("профиль базы/хранилища отличается от профиля lock-refresh прерванного прогона")
+            if not set(current["objects"]) <= set(legacy["objects"]):
+                return block("объекты задачи шире объектов lock-refresh прерванного прогона")
+        lock_basis = confirmed_lock_basis(root, task, repo_db, current["objects"])
+        holder = db_lock_holder(root, db_id)
+        if holder:
+            return block("по базе выполняется операция с хранилищем: " + str(holder.get("receipt", "")))
+    except (ValueError, OSError) as exc:
+        return block(redact(str(exc)))
+    if args.dry_run:
+        print("=== safe_apply: --dry-run — проверки confirm-applied пройдены, платформа не запускалась ===")
+        return 0
+    # 5. actual state of the infobase (read-only platform steps)
+    skills_dir = find_skills_dir(root)
+    if not skills_dir.is_dir():
+        skills_dir = find_skills_dir(ROOT)
+    from datetime import datetime, timezone
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    evidence = root / "pilot-control" / task / "apply-verify" / f"{run.get('run_id')}-{stamp}"
+    verify_args = build_ps_args(db, config_src, files_rel, is_update=True)
+    verify_args += ["-ConfigDir", config_src, "-Files", ",".join(files_rel),
+                    "-ObjectNames", ",".join(current["objects"]), "-EvidenceDir", str(evidence)]
+    verify_args += repository_load_args(repo_db["repository"])
+    try:
+        limit = verify_timeout_seconds(db)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    STAGE_TIMEOUT_SECONDS = min(limit, stage_budget(VERIFY_SKILL) or 0) if args.shell_budget_seconds else limit
+    if not STAGE_TIMEOUT_SECONDS:
+        return BUDGET_EXIT
+    attempt = {"started_at": _utc_now(), "evidence": str(evidence.relative_to(root)).replace("\\", "/"),
+               "timeout_seconds": STAGE_TIMEOUT_SECONDS, "state": "started"}
+    run.setdefault("verifications", []).append(attempt)
+    journal._save()
+    code = run_skill(VERIFY_SKILL, verify_args, skills_dir)
+    attempt.update(finished_at=_utc_now(), exit=code, signal=LAST_STAGE_SIGNAL)
+    rows = compare_verified_files(root / config_src, evidence, files_rel)
+    report = {}
+    try:
+        report = json.loads((evidence / "verify.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        pass
+    checked = [r for r in rows if "skipped" not in r]
+    complete = (code == 0 and LAST_STAGE_SIGNAL in ("platform-started", None) and report.get("completed") is True
+                and checked and all(r["equal"] for r in checked))
+    attempt["files"] = rows
+    attempt["state"] = "verified" if complete else "not_verified"
+    journal._save()
+    if not complete:
+        for r in checked:
+            if not r["equal"]:
+                where = [k for k in ("main", "db") if r[k] != r["source"]]
+                print(f"  {r['file']}: не совпадает с исходником в {', '.join(where) or 'исходнике'}"
+                      f"{' (нет в выгрузке)' if any(r[k] is None for k in where) else ''}", file=sys.stderr)
+        if code == STAGE_TIMEOUT_EXIT:
+            return block("проверка не завершилась за отведённое время (процесс 1cv8 мог остаться; ИБ не менялась)")
+        if LAST_STAGE_SIGNAL == "ack":
+            return block(f"проверка отказала до запуска платформы (exit {code})")
+        return block("фактическое состояние не подтверждено: правка должна совпасть с исходником и в основной "
+                     "конфигурации, и в конфигурации БД")
+    # 6. evidence first, then the journal resolution
+    confirmation = {"method": "platform-verified-after-interrupted-apply", "run_id": run.get("run_id"),
+                    "verified_at": attempt["finished_at"], "evidence": attempt["evidence"],
+                    "scope_basis": basis, "lock_basis": str(Path(lock_basis).relative_to(root)).replace("\\", "/"),
+                    "checks": ["main configuration == sources", "database configuration == sources",
+                               "no process refers to the infobase", "guard", "profile", "scope", "capture"]}
+    try:
+        from repository_support import record_apply
+        record_apply(root, task, db_id, plan_files, config_src, confirmation=confirmation)
+        (evidence / "confirmation.json").write_text(json.dumps(confirmation, ensure_ascii=False, indent=2), encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        return block(f"запись evidence не удалась: {redact(str(exc))}")
+    run["resolution"] = {"at": _utc_now(), "method": confirmation["method"], "evidence": attempt["evidence"],
+                         "reason": "основная конфигурация и конфигурация БД содержат версию файлов задачи из исходников",
+                         "resolved_from_task": task}
+    journal._save()
+    print(f"\n=== safe_apply: правка подтверждена по фактическому состоянию ИБ ({len(checked)} файл(ов)); "
+          "LoadConfigFromFiles/UpdateDBCfg не повторялись. Дальше: свежий diff, затем помещение ===")
+    return 0
+
+
+def verify_timeout_seconds(db: dict) -> int:
+    value = db.get("apply_verify_timeout_seconds", stage_timeout_seconds(db))
+    if type(value) is not int or not 60 <= value <= 7200:
+        raise ValueError("apply_verify_timeout_seconds must be an integer 60..7200")
+    return value
 
 
 def run_skill(skill_name: str, ps_args: list[str], skills_dir: Path) -> int:
@@ -480,6 +714,10 @@ def _main(held: list) -> int:
                              "хватает остатка, не запускается; лимит этапа урезается до остатка")
     parser.add_argument("--resolve-unknown-outcome", default="",
                         help="после проверки человеком: что установлено о незавершённом этапе прошлого apply")
+    parser.add_argument("--confirm-applied", action="store_true",
+                        help="после прерванного apply: проверить фактическое состояние ИБ (основная конфигурация "
+                             "и конфигурация БД) без повторных LoadConfigFromFiles/UpdateDBCfg и при совпадении "
+                             "закрыть прогон и записать evidence для помещения")
     parser.add_argument("--baseline", default="unknown", choices=["unknown", "confirmed", "stale"],
                         help="DB baseline state: unknown (default, WARN в guard) | confirmed "
                              "(явное подтверждение пользователя baseline sync repository → DB) | "
@@ -546,6 +784,8 @@ def _main(held: list) -> int:
         return 2
     # under the database lock: every task's journal of this workspace counts
     pending = unresolved_for_database(project_root_path, db_id)
+    if args.confirm_applied:
+        return confirm_applied(project_root_path, task, db_id, db, config_src, journal, pending, args, stage_budget)
     if pending and not args.resolve_unknown_outcome:
         for _journal, run, why in pending:
             print(f"ERROR: незавершённый apply по базе '{db_id}' (задача {run.get('task')}, run {run.get('run_id')}): "
@@ -608,12 +848,12 @@ def _main(held: list) -> int:
         return 0
 
     # 6. db-load-xml Partial
-    journal.begin_run()
     skills_dir = find_skills_dir(project_root_path)
     if not skills_dir.is_dir():
         # Fallback: harness skills (for development)
         skills_dir = find_skills_dir(ROOT)
     ps_args_load = build_ps_args(db, config_src, files_rel, is_update=False)
+    scope = None
     if db.get("repository", {}).get("enabled"):
         # The load into a repository-bound infobase gets the same validated repository profile as
         # the lock-refresh (address + names of credential variables; windows-user-env values are
@@ -621,10 +861,12 @@ def _main(held: list) -> int:
         try:
             from repository_support import profile as repository_profile
             repo_db = repository_profile(project_root_path, db_id, "lock")
+            scope = run_scope(project_root_path, task, repo_db, config_src, plan_files)
         except (ValueError, OSError) as exc:
             print(f"ERROR repository profile for load: {redact(str(exc))}", file=sys.stderr)
             return 2
         ps_args_load += repository_load_args(repo_db["repository"])
+    journal.begin_run(scope)
     STAGE_TIMEOUT_SECONDS = stage_budget("db-load-xml")
     if not STAGE_TIMEOUT_SECONDS:
         journal.skip("db-load-xml", "shell budget exhausted before start")

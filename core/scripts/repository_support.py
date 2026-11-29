@@ -473,13 +473,18 @@ def file_hashes(root, paths):
     return result
 
 
-def record_apply(root, task, db_id, files, config_src):
+def record_apply(root, task, db_id, files, config_src, confirmation=None):
+    """Publication evidence of an applied change. confirmation: how an interrupted run was closed
+    (safe_apply --confirm-applied: platform check of the main and database configuration)."""
     db = profile(root, db_id, 'commit')
     paths = list(files)
     paths += [f'specs/{task}/03_solution_spec.md', f'specs/{task}/06_change_report.md',
               f'pilot-control/{task}/review.md']
     data = {'state': 'applied', 'db': db_id, 'profile_hash': fingerprint(db),
-            'objects': required_objects(config_src, files), 'file_hashes': file_hashes(root, paths)}
+            'objects': required_objects(config_src, files), 'file_hashes': file_hashes(root, paths),
+            'method': confirmation['method'] if confirmation else 'safe_apply load+update succeeded'}
+    if confirmation:
+        data['confirmation'] = confirmation
     folder = receipt_root(root, task)
     folder.mkdir(parents=True, exist_ok=True)
     temp = folder / 'apply.json.tmp'
@@ -487,7 +492,20 @@ def record_apply(root, task, db_id, files, config_src):
     temp.replace(folder / 'apply.json')
 
 
+def unresolved_apply(root, db_id):
+    """Unfinished safe_apply runs on this database (any task): publication waits for them."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from safe_apply import unresolved_for_database
+    return [(run.get('task'), run.get('run_id'), why) for _j, run, why in unresolved_for_database(Path(root), db_id)]
+
+
 def check_publication_evidence(root, task, db, objects, existing_change):
+    pending = unresolved_apply(root, db['id'])
+    if pending:
+        task_id, run_id, why = pending[0]
+        raise ValueError(f'repository: unfinished apply on this database (task {task_id}, run {run_id}: {why}); '
+                         'confirm it with safe_apply --confirm-applied or resolve it before publication')
     sdd = (Path(root) / 'specs' / task / '03_solution_spec.md').exists()
     if existing_change and not sdd:
         return 'explicit-existing-change; no Harness apply claim'
@@ -501,6 +519,11 @@ def check_publication_evidence(root, task, db, objects, existing_change):
         raise ValueError('repository: apply evidence differs from publication scope/profile')
     if file_hashes(root, entry['file_hashes']) != entry['file_hashes']:
         raise ValueError('repository: source/spec/review changed after apply; publication blocked')
+    if entry.get('confirmation'):
+        c = entry['confirmation']
+        if not isinstance(c, dict) or c.get('method') != 'platform-verified-after-interrupted-apply' or not c.get('evidence'):
+            raise ValueError('repository: apply confirmation record is incomplete; publication blocked')
+        return f"unchanged Harness apply/spec/review evidence; confirmed after interrupted run {c.get('run_id')} by platform check ({c['evidence']})"
     return 'unchanged Harness apply/spec/review evidence'
 
 
