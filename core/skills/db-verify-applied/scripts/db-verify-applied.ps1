@@ -116,6 +116,16 @@ $live = @($table | Where-Object {
     $line -and -not $ancestors.ContainsKey($_.Id) -and ($needles | Where-Object {
         $line.Replace('\', '/').IndexOf($_.Replace('\', '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0 })
 })
+# A 1C process whose command line cannot be read (another user, elevated, protected) may be
+# working with this infobase: that is not proof of absence — refuse.
+$unreadable = @($table | Where-Object {
+    -not $_.CommandLine -and -not $ancestors.ContainsKey($_.Id) -and
+    ([string]$_.Name) -match '^(1cv8|1cv8c|1cv8s|1cv8st|ibcmd)(\.exe)?$'
+})
+if ($unreadable.Count -gt 0) {
+    foreach ($p in $unreadable) { Write-Host "  process $($p.Id) $($p.Name): command line is not readable" -ForegroundColor Red }
+    Fail-BeforeLaunch 'a 1C process with an unreadable command line may refer to this infobase: confirmation refused; nothing was started' 5
+}
 if ($live.Count -gt 0) {
     foreach ($p in $live) { Write-Host "  live process $($p.Id) $($p.Name) refers to this infobase" -ForegroundColor Red }
     Fail-BeforeLaunch 'a process that refers to this infobase is still running: wait for it or check it; nothing was started' 5

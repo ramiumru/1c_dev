@@ -259,6 +259,14 @@ class ConfirmAppliedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'fresh diff'):  # diff → помещение: a fresh diff is still required
             repository_support.find_diff_receipt(self.root, TASK, self._repo_db(), OBJECTS)
         self.assertEqual(safe_apply.unresolved_for_database(self.root, 'demo-test'), [])
+        # confirm-applied -> fresh diff -> publication: a diff run after apply.json is accepted
+        time.sleep(0.01)
+        diff = self._receipt('29991231T000000000000Z-0009', {'operation': 'diff', 'state': 'succeeded',
+                                                              'objects': OBJECTS, 'repository_version': 7})
+        (diff.parent / 'report.txt').write_text('diff', encoding='utf-8')
+        self.assertEqual(repository_support.find_diff_receipt(self.root, TASK, self._repo_db(), OBJECTS), str(diff))
+        repository_support.find_lock_receipt(self.root, TASK, self._repo_db(), OBJECTS)
+        self.assertIn('confirmed after interrupted run', self.publication())
         evidence = self.root / run['resolution']['evidence']
         texts = [output] + [p.read_text(encoding='utf-8', errors='replace') for p in evidence.rglob('*') if p.is_file()]
         for secret in (DB_SECRET, REPO_SECRET, REPO_SECRET.replace('"', '""'), REPO_USER):
@@ -380,6 +388,108 @@ class ConfirmAppliedTests(unittest.TestCase):
         self._interrupted_run(scope=False)
         code, output = self.confirm()
         self.assertBlocked(code, output, 'без scope')
+
+    # --- review of 16561f6 -------------------------------------------------------------------
+    def apply_json(self):
+        return self.root / 'pilot-control' / TASK / 'repository' / 'apply.json'
+
+    def test_source_changed_between_comparison_and_evidence_blocks(self):
+        self._infobase_state()
+        self._interrupted_run()
+        original = safe_apply.compare_verified_files
+
+        def compare_then_edit(*a, **k):
+            rows = original(*a, **k)              # the dumps matched the verified snapshot ...
+            self._write(PLAN, '// edited while the evidence was being written\n')  # ... then the source moved
+            return rows
+        with patch.object(safe_apply, 'compare_verified_files', side_effect=compare_then_edit):
+            code, output = self.confirm()
+        self.assertBlocked(code, output, 'во время сверки изменились ' + PLAN)
+        self.assertEqual(self.journal_run()['verifications'][-1]['state'], 'changed_during_verification')
+
+    def test_dumps_are_compared_with_the_snapshot_not_with_a_later_source(self):
+        self._infobase_state()
+        self._interrupted_run()
+        original = safe_apply.compare_verified_files
+
+        def edit_then_compare(*a, **k):
+            # a source edit after the snapshot must not make the dumps "match" the new text
+            self._write(PLAN, '// fixture module v2\r\nПроцедура Демо() КонецПроцедуры\r\n'.replace('v2', 'v9'))
+            return original(*a, **k)
+        with patch.object(safe_apply, 'compare_verified_files', side_effect=edit_then_compare):
+            code, output = self.confirm()
+        self.assertBlocked(code, output, 'во время сверки изменились')
+
+    def test_record_apply_writes_the_verified_snapshot_and_refuses_a_moved_one(self):
+        repo_db = self._repo_db()
+        paths = safe_apply.scope_paths(TASK, [PLAN])
+        snap, _ = safe_apply.read_snapshot(self.root, paths)
+        snapshot = {'profile_hash': repository_support.fingerprint(repo_db), 'file_hashes': snap}
+        self._write(PLAN, '// moved after verification\n')
+        with self.assertRaisesRegex(ValueError, 'changed after verification'):
+            repository_support.record_apply(self.root, TASK, 'demo-test', [PLAN], SRC, snapshot=snapshot)
+        self.assertFalse(self.apply_json().exists())
+        self._write(PLAN, '// fixture module v2\r\nПроцедура Демо() КонецПроцедуры\r\n')
+        repository_support.record_apply(self.root, TASK, 'demo-test', [PLAN], SRC, snapshot=snapshot)
+        self.assertEqual(json.loads(self.apply_json().read_text(encoding='utf-8'))['file_hashes'], snap)
+
+    def test_long_verification_is_a_call_parameter_and_keeps_legacy_binding(self):
+        self._infobase_state()
+        self._receipt('20261103T000000000000Z-0003', {
+            'operation': 'lock', 'state': 'succeeded', 'objects': OBJECTS, 'acquired_now': [],
+            'lock_kind': 'refresh', 'refresh_of': str(self.capture_receipt),
+            'lock_assessment': 'refresh_confirmed', 'started_at': '2026-11-03T00:00:00+00:00'})
+        self._interrupted_run(scope=False)          # old journal: profile bound only by the lock-refresh
+        profile_before = (self.root / '.v8-project.json').read_bytes()
+        code, output = self.run_safe_apply(('--confirm-applied', '--verify-timeout-seconds', '1500',
+                                            '--shell-budget-seconds', '3600'))
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.journal_run()['verifications'][-1]['timeout_seconds'], 1500)
+        self.assertEqual((self.root / '.v8-project.json').read_bytes(), profile_before)
+        self.assertIn('lock-refresh', json.loads(self.apply_json().read_text(encoding='utf-8'))['confirmation']['scope_basis'])
+
+    def test_verify_timeout_needs_confirm_and_a_sane_value(self):
+        for extra in (('--verify-timeout-seconds', '1500'), ('--confirm-applied', '--verify-timeout-seconds', '30')):
+            code, output = self.run_safe_apply(extra)
+            self.assertEqual(code, 2, output)
+
+    def _fake_cim(self, extra_rows):
+        """Windows path of the process check: Get-CimInstance Win32_Process, with real rows for the
+        processes of this machine plus the given ones."""
+        mod = self.root / 'psmods' / 'FakeCim'
+        mod.mkdir(parents=True)
+        (mod / 'FakeCim.psd1').write_text("@{ ModuleVersion = '1.0'; RootModule = 'FakeCim.psm1'; "
+                                          "FunctionsToExport = @('Get-CimInstance') }", encoding='utf-8')
+        (mod / 'FakeCim.psm1').write_text(r'''
+function Get-CimInstance {
+    [CmdletBinding()] param([Parameter(Position = 0)][string]$ClassName)
+    $rows = @(Get-Process | ForEach-Object {
+        $parent = 0; try { if ($_.Parent) { $parent = $_.Parent.Id } } catch { }
+        [pscustomobject]@{ ProcessId = $_.Id; ParentProcessId = $parent; Name = "$($_.ProcessName)"; CommandLine = $_.CommandLine } })
+    $rows + @($env:FAKE_CIM_EXTRA | ConvertFrom-Json)
+}
+''', encoding='utf-8')
+        return patch.dict(os.environ, {'PSModulePath': str(self.root / 'psmods') + os.pathsep + os.environ.get('PSModulePath', ''),
+                                       'FAKE_CIM_EXTRA': json.dumps(extra_rows)})
+
+    def test_windows_1cv8_with_unreadable_command_line_refuses(self):
+        self._infobase_state()
+        self._interrupted_run()
+        rows = [{'ProcessId': 999991, 'ParentProcessId': 1, 'Name': '1cv8.exe', 'CommandLine': None}]
+        with self._fake_cim(rows):                 # other command lines ARE readable
+            code, output = self.confirm()
+        self.assertBlocked(code, output, '999991 1cv8.exe: command line is not readable')
+        self.assertEqual(self.calls(), [])
+
+    def test_windows_unreadable_non_1c_and_readable_foreign_1cv8_do_not_block(self):
+        self._infobase_state()
+        self._interrupted_run()
+        rows = [{'ProcessId': 999992, 'ParentProcessId': 1, 'Name': 'svchost.exe', 'CommandLine': None},
+                {'ProcessId': 999993, 'ParentProcessId': 1, 'Name': '1cv8.exe',
+                 'CommandLine': '1cv8.exe DESIGNER /F "C:\\Bases\\Unrelated"'}]
+        with self._fake_cim(rows):
+            code, output = self.confirm()
+        self.assertEqual(code, 0, output)
 
     def test_nothing_to_confirm(self):
         code, output = self.confirm()

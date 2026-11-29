@@ -397,20 +397,38 @@ def scope_paths(task: str, plan_files: list[str]) -> list[str]:
                                f"pilot-control/{task}/review.md"]
 
 
-def scope_hashes(root: Path, paths: list[str]) -> dict:
+def _normalize(data: bytes) -> bytes:
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    return data.replace(b"\r\n", b"\n")
+
+
+def read_snapshot(root: Path, paths: list[str]):
+    """One read per file: raw SHA-256 (evidence) and BOM/EOL-normalised SHA-256 (comparison with
+    platform dumps) of the SAME bytes. Missing file -> None."""
     import hashlib
-    result = {}
+    raw, norm = {}, {}
     for rel in paths:
-        path = (root / rel)
-        result[rel] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-    return result
+        path = root / rel
+        if path.is_file():
+            data = path.read_bytes()
+            raw[rel] = hashlib.sha256(data).hexdigest()
+            norm[rel] = hashlib.sha256(_normalize(data)).hexdigest()
+        else:
+            raw[rel] = norm[rel] = None
+    return raw, norm
 
 
-def run_scope(root: Path, task: str, repo_db: dict, config_src: str, plan_files: list[str]) -> dict:
+def scope_hashes(root: Path, paths: list[str]) -> dict:
+    return read_snapshot(root, paths)[0]
+
+
+def run_scope(root: Path, task: str, repo_db: dict, config_src: str, plan_files: list[str],
+              file_hashes: dict = None) -> dict:
     from repository_support import fingerprint, required_objects
     return {"profile_hash": fingerprint(repo_db), "files": sorted(plan_files),
             "objects": required_objects(config_src, plan_files),
-            "file_hashes": scope_hashes(root, scope_paths(task, plan_files))}
+            "file_hashes": file_hashes if file_hashes is not None else scope_hashes(root, scope_paths(task, plan_files))}
 
 
 def normalized_text_hash(path: Path):
@@ -418,19 +436,20 @@ def normalized_text_hash(path: Path):
     import hashlib
     if not path.is_file():
         return None
-    data = path.read_bytes()
-    if data.startswith(b"\xef\xbb\xbf"):
-        data = data[3:]
-    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+    return hashlib.sha256(_normalize(path.read_bytes())).hexdigest()
 
 
-def compare_verified_files(source_root: Path, evidence: Path, files_rel: list[str]) -> list[dict]:
+def compare_verified_files(source_hashes: dict, config_src: str, evidence: Path, files_rel: list[str]) -> list[dict]:
+    """source_hashes: normalised hashes of the snapshot taken BEFORE the platform check,
+    keyed by project-relative path — the dumps are compared with that snapshot, not with
+    whatever the source files contain at comparison time."""
+    prefix = config_src.replace("\\", "/").rstrip("/") + "/"
     rows = []
     for rel in files_rel:
         if Path(rel).name in SCOPE_SERVICE_FILES:
             rows.append({"file": rel, "skipped": "service file, not part of a partial load"})
             continue
-        row = {"file": rel, "source": normalized_text_hash(source_root / rel),
+        row = {"file": rel, "source": source_hashes.get(prefix + rel),
                "main": normalized_text_hash(evidence / "main" / rel),
                "db": normalized_text_hash(evidence / "db" / rel)}
         row["equal"] = bool(row["source"]) and row["source"] == row["main"] == row["db"]
@@ -507,10 +526,12 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
         return block("guard не пройден (spec/review/scope/окружение)")
     # 4. profile, scope and capture
     try:
-        from repository_support import profile as repository_profile, required_objects, confirmed_lock_basis
+        from repository_support import profile as repository_profile, required_objects, confirmed_lock_basis, fingerprint
         from safe_repository import db_lock_holder
         repo_db = repository_profile(root, db_id, "commit")
-        current = run_scope(root, task, repo_db, config_src, plan_files)
+        # the snapshot that the platform check is compared with and that apply.json records
+        snap_raw, snap_norm = read_snapshot(root, scope_paths(task, plan_files))
+        current = run_scope(root, task, repo_db, config_src, plan_files, file_hashes=snap_raw)
         recorded = run.get("scope")
         if recorded:
             basis = "scope записан прогоном"
@@ -548,12 +569,10 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
     verify_args += ["-ConfigDir", config_src, "-Files", ",".join(files_rel),
                     "-ObjectNames", ",".join(current["objects"]), "-EvidenceDir", str(evidence)]
     verify_args += repository_load_args(repo_db["repository"])
-    try:
-        limit = verify_timeout_seconds(db)
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
-    STAGE_TIMEOUT_SECONDS = min(limit, stage_budget(VERIFY_SKILL) or 0) if args.shell_budget_seconds else limit
+    # call parameter, never a profile key: a profile change would change its fingerprint and break
+    # the binding to the run's scope / lock-refresh receipt
+    limit = args.verify_timeout_seconds or stage_timeout_seconds(db)
+    STAGE_TIMEOUT_SECONDS = stage_budget(VERIFY_SKILL, limit)
     if not STAGE_TIMEOUT_SECONDS:
         return BUDGET_EXIT
     attempt = {"started_at": _utc_now(), "evidence": str(evidence.relative_to(root)).replace("\\", "/"),
@@ -562,7 +581,7 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
     journal._save()
     code = run_skill(VERIFY_SKILL, verify_args, skills_dir)
     attempt.update(finished_at=_utc_now(), exit=code, signal=LAST_STAGE_SIGNAL)
-    rows = compare_verified_files(root / config_src, evidence, files_rel)
+    rows = compare_verified_files(snap_norm, config_src, evidence, files_rel)
     report = {}
     try:
         report = json.loads((evidence / "verify.json").read_text(encoding="utf-8-sig"))
@@ -586,7 +605,19 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
             return block(f"проверка отказала до запуска платформы (exit {code})")
         return block("фактическое состояние не подтверждено: правка должна совпасть с исходником и в основной "
                      "конфигурации, и в конфигурации БД")
-    # 6. evidence first, then the journal resolution
+    # 6. the snapshot that passed the check must still be the current state
+    try:
+        again_raw, _ = read_snapshot(root, scope_paths(task, plan_files))
+        again_profile = fingerprint(repository_profile(root, db_id, "commit"))
+    except (ValueError, OSError) as exc:
+        return block(f"профиль после сверки не читается: {redact(str(exc))}")
+    moved = sorted(k for k in snap_raw if again_raw.get(k) != snap_raw[k])
+    if moved or again_profile != current["profile_hash"]:
+        attempt["state"] = "changed_during_verification"
+        journal._save()
+        return block("во время сверки изменились " + (", ".join(moved) if moved else "профиль базы/хранилища")
+                     + ": сверенный снимок больше не текущий")
+    # 7. evidence first (bound to the verified snapshot), then the journal resolution
     confirmation = {"method": "platform-verified-after-interrupted-apply", "run_id": run.get("run_id"),
                     "verified_at": attempt["finished_at"], "evidence": attempt["evidence"],
                     "scope_basis": basis, "lock_basis": str(Path(lock_basis).relative_to(root)).replace("\\", "/"),
@@ -594,7 +625,8 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
                                "no process refers to the infobase", "guard", "profile", "scope", "capture"]}
     try:
         from repository_support import record_apply
-        record_apply(root, task, db_id, plan_files, config_src, confirmation=confirmation)
+        record_apply(root, task, db_id, plan_files, config_src, confirmation=confirmation,
+                     snapshot={"profile_hash": current["profile_hash"], "file_hashes": snap_raw})
         (evidence / "confirmation.json").write_text(json.dumps(confirmation, ensure_ascii=False, indent=2), encoding="utf-8")
     except (OSError, ValueError) as exc:
         return block(f"запись evidence не удалась: {redact(str(exc))}")
@@ -605,13 +637,6 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
     print(f"\n=== safe_apply: правка подтверждена по фактическому состоянию ИБ ({len(checked)} файл(ов)); "
           "LoadConfigFromFiles/UpdateDBCfg не повторялись. Дальше: свежий diff, затем помещение ===")
     return 0
-
-
-def verify_timeout_seconds(db: dict) -> int:
-    value = db.get("apply_verify_timeout_seconds", stage_timeout_seconds(db))
-    if type(value) is not int or not 60 <= value <= 7200:
-        raise ValueError("apply_verify_timeout_seconds must be an integer 60..7200")
-    return value
 
 
 def run_skill(skill_name: str, ps_args: list[str], skills_dir: Path) -> int:
@@ -718,26 +743,34 @@ def _main(held: list) -> int:
                         help="после прерванного apply: проверить фактическое состояние ИБ (основная конфигурация "
                              "и конфигурация БД) без повторных LoadConfigFromFiles/UpdateDBCfg и при совпадении "
                              "закрыть прогон и записать evidence для помещения")
+    parser.add_argument("--verify-timeout-seconds", type=int, default=0,
+                        help="--confirm-applied: лимит сверки (60..7200 с; по умолчанию = лимит этапа профиля). "
+                             "Параметр вызова, а не профиля: профиль и его хеш не меняются")
     parser.add_argument("--baseline", default="unknown", choices=["unknown", "confirmed", "stale"],
                         help="DB baseline state: unknown (default, WARN в guard) | confirmed "
                              "(явное подтверждение пользователя baseline sync repository → DB) | "
                              "stale (guard заблокирует apply)")
     args = parser.parse_args()
     started = time.monotonic()
+    if args.verify_timeout_seconds and (not args.confirm_applied or not 60 <= args.verify_timeout_seconds <= 7200):
+        print("ERROR: --verify-timeout-seconds: только с --confirm-applied, 60..7200", file=sys.stderr)
+        return 2
     if args.shell_budget_seconds and args.shell_budget_seconds < MIN_STAGE_SECONDS + BUDGET_MARGIN_SECONDS:
         print(f"ERROR: --shell-budget-seconds < {MIN_STAGE_SECONDS + BUDGET_MARGIN_SECONDS}", file=sys.stderr)
         return 2
 
-    def stage_budget(name: str) -> int:
-        """Timeout for the next stage, or 0 when the shell budget cannot cover a stage start."""
+    def stage_budget(name: str, limit: int = 0) -> int:
+        """Timeout for the next stage, or 0 when the shell budget cannot cover a stage start.
+        limit: this stage's own limit (default: the profile's apply stage limit)."""
+        limit = limit or stage_limit
         if not args.shell_budget_seconds:
-            return stage_limit
+            return limit
         remaining = int(args.shell_budget_seconds - BUDGET_MARGIN_SECONDS - (time.monotonic() - started))
         if remaining < MIN_STAGE_SECONDS:
             print(f"=== safe_apply: этап '{name}' НЕ запущен: остаток бюджета оболочки {max(remaining, 0)} с "
                   f"меньше {MIN_STAGE_SECONDS} с ===", flush=True)
             return 0
-        return min(stage_limit, remaining)
+        return min(limit, remaining)
 
     task = args.task.strip()
     db_id = args.db.strip()

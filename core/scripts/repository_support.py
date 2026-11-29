@@ -473,15 +473,24 @@ def file_hashes(root, paths):
     return result
 
 
-def record_apply(root, task, db_id, files, config_src, confirmation=None):
+def record_apply(root, task, db_id, files, config_src, confirmation=None, snapshot=None):
     """Publication evidence of an applied change. confirmation: how an interrupted run was closed
-    (safe_apply --confirm-applied: platform check of the main and database configuration)."""
+    (safe_apply --confirm-applied: platform check of the main and database configuration).
+    snapshot: {'profile_hash', 'file_hashes'} that passed that check — recorded as is, and refused
+    when the current state no longer equals it."""
     db = profile(root, db_id, 'commit')
     paths = list(files)
     paths += [f'specs/{task}/03_solution_spec.md', f'specs/{task}/06_change_report.md',
               f'pilot-control/{task}/review.md']
-    data = {'state': 'applied', 'db': db_id, 'profile_hash': fingerprint(db),
-            'objects': required_objects(config_src, files), 'file_hashes': file_hashes(root, paths),
+    hashes, profile_hash = file_hashes(root, paths), fingerprint(db)
+    if snapshot is not None:
+        if set(snapshot.get('file_hashes', {})) != set(paths) or any(v is None for v in snapshot['file_hashes'].values()):
+            raise ValueError('repository: verified snapshot does not cover the apply evidence files')
+        if snapshot['file_hashes'] != hashes or snapshot.get('profile_hash') != profile_hash:
+            raise ValueError('repository: source/spec/review/profile changed after verification; evidence not written')
+        hashes, profile_hash = dict(snapshot['file_hashes']), snapshot['profile_hash']
+    data = {'state': 'applied', 'db': db_id, 'profile_hash': profile_hash,
+            'objects': required_objects(config_src, files), 'file_hashes': hashes,
             'method': confirmation['method'] if confirmation else 'safe_apply load+update succeeded'}
     if confirmation:
         data['confirmation'] = confirmation
