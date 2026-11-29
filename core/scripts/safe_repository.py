@@ -165,16 +165,27 @@ def _busy_error(holder):
                       "--reason \"...\". Do not start another operation.")
 
 
+def _publish_owner(lock_path, data):
+    """Inside the mutex, after checking that there is no holder: the complete owner lock appears
+    at once (temp file, flushed, then os.replace). A stop while writing leaves only a temp file
+    (*.tmp, never read as a lock): the database stays free."""
+    lock_path = Path(lock_path)
+    tmp = lock_path.with_name(f'{lock_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp')
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        fh.write(json.dumps(data, ensure_ascii=False))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, lock_path)
+
+
 def _acquire_owner(lock_path, db_id, receipt_file, operation, mode):
     """Inside the mutex: create the owner lock or refuse. Returns the owner token."""
     token = uuid.uuid4().hex
     holder = _read_lock(lock_path)
     if holder is not None:
         raise _busy_error(holder)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-        json.dump({'db': db_id, 'receipt': str(receipt_file), 'token': token, 'operation': operation,
-                   'mode': mode, 'created_at': _now(), 'pid': os.getpid()}, fh, ensure_ascii=False)
+    _publish_owner(lock_path, {'db': db_id, 'receipt': str(receipt_file), 'token': token, 'operation': operation,
+                               'mode': mode, 'created_at': _now(), 'pid': os.getpid()})
     return token
 
 
@@ -581,6 +592,25 @@ def _run_job_alive(root, log, receipt_file):
     return _run_recorded(root, db, operation, objects, args, log, receipt_file, timeout, lock_path, receipt['lock_token'])
 
 
+RELEASING_STATES = {'succeeded', 'no_changes', 'not_started', 'reconciled', 'released'}
+
+
+def _still_owned(path, entry):
+    """Under the mutex: does the owner lock still name this receipt with its token?
+    None when the mutex is busy (a transition is happening right now)."""
+    lock_file = entry.get('lock_file')
+    if not lock_file:
+        return False
+    try:
+        with _FileLock(Path(lock_file).with_suffix('.mutex'), 0, 'busy'):
+            holder = _read_lock(Path(lock_file))
+            disk = read_json(path)
+            return bool(holder and holder.get('receipt') == str(path) and holder.get('token')
+                        and holder.get('token') == disk.get('lock_token'))
+    except ValueError:
+        return None
+
+
 def wait_receipt(root, receipt_path, max_wait=WAIT_LIMIT_SECONDS, poll=5):
     root = Path(root).resolve()
     path = Path(receipt_path).resolve()
@@ -597,6 +627,16 @@ def wait_receipt(root, receipt_path, max_wait=WAIT_LIMIT_SECONDS, poll=5):
             entry, unreadable = None, exc
         if entry is not None:
             state = entry.get('state')
+            if state in TERMINAL_STATES and state in RELEASING_STATES:
+                owned = _still_owned(path, entry)
+                if owned is None:
+                    state = None  # ownership transition in progress: look again
+                elif owned:
+                    print(f'repository: state={state} recorded, but the database lock is still held by this '
+                          'receipt (stopped between recording and release). The database stays locked: ask the '
+                          'user to confirm that no 1cv8 Designer / runner for this base is alive, then --reconcile.',
+                          file=sys.stderr)
+                    return WAIT_STALE
             if state in TERMINAL_STATES:
                 print(json.dumps({k: entry.get(k) for k in ('operation', 'state', 'repository_version', 'runner_exit',
                                                              'started_at', 'finished_at', 'outcome_known', 'diagnostic')}, ensure_ascii=False))
@@ -678,9 +718,11 @@ class database_hold:
     lock/unlock/commit/diff on this database refuse as busy.
 
     Crash safety: the hold record (receipt.json with the token) is written BEFORE the owner lock,
-    both inside the database mutex. A failed or interrupted record write leaves no lock (the
-    database stays free); a process that stops after the lock leaves a record whose token
-    matches the lock, and its liveness lock is gone, so --reconcile <receipt> releases it.
+    both inside the database mutex, and the lock is published atomically (_publish_owner). A
+    failed or interrupted record or lock write leaves no lock (the database stays free); a
+    process that stops after the publication leaves a readable lock whose token matches the
+    record, and its liveness lock is gone, so --reconcile <receipt> releases it. Release writes
+    "released" and then removes the lock; --wait reports success only when the lock is gone.
     keep(): the protected step's outcome is unknown (a Designer may still run) — __exit__ then
     keeps the lock and marks the record outcome_unknown until --reconcile."""
 
@@ -715,11 +757,9 @@ class database_hold:
                                                 'state': 'holding', 'started_at': _now(), 'lock_token': token,
                                                 'lock_file': str(self.lock_path), 'pid': os.getpid(),
                                                 'automatic_retry_allowed': False})
-                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-                    json.dump({'db': self.db_id, 'receipt': str(self.receipt_file), 'token': token,
-                               'operation': 'confirm-applied', 'mode': 'foreground', 'created_at': _now(),
-                               'pid': os.getpid()}, fh, ensure_ascii=False)
+                _publish_owner(self.lock_path, {'db': self.db_id, 'receipt': str(self.receipt_file), 'token': token,
+                                                'operation': 'confirm-applied', 'mode': 'foreground',
+                                                'created_at': _now(), 'pid': os.getpid()})
                 self.token = token
         except BaseException:
             self.alive.__exit__(None, None, None)

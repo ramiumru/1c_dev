@@ -66,6 +66,13 @@ elif stage == 'update':
 elif stage == 'dump':
     if mode == 'hang':
         time.sleep(hang)
+    if mode == 'orphan':
+        import signal
+        os.kill(os.getppid(), signal.SIGKILL)     # the PowerShell runner crashes ...
+        for fd in (0, 1, 2):
+            os.close(fd)                          # ... the Designer detaches and keeps running
+        time.sleep(hang)
+        sys.exit(0)
     out = pathlib.Path(val('/DumpConfigToFiles'))
     if main.exists():
         shutil.copytree(main, out, dirs_exist_ok=True)
@@ -699,20 +706,148 @@ function Get-CimInstance {
         code, output = self.confirm()                       # nothing left behind: the next attempt works
         self.assertEqual(code, 0, output)
 
-    def test_stop_between_record_and_lock_leaves_the_database_free(self):
+    def _assert_free_after_stop(self):
         import safe_repository
-        self._child_hold('real_open = os.open\n'
-                         'def stop_on_lock(path, flags, *a):\n'
-                         '    if str(path).endswith(".lock") and flags & os.O_EXCL: os._exit(0)\n'
-                         '    return real_open(path, flags, *a)\n'
-                         'safe_repository.os.open = stop_on_lock\n'
-                         'h.__enter__()\n')
         self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
         record = self._holds()[-1]
         self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['state'], 'holding')
         code, output = self._repo_main('--wait', str(record), '--max-wait', '0')
         self.assertEqual(code, safe_repository.WAIT_FAILED, output)
         self.assertIn('not_held', output)
+        code, output = self._unlock_via_entry_point()      # free: not refused as busy
+        self.assertNotIn('database is busy', output)
+
+    def test_stop_inside_the_owner_lock_write_leaves_the_database_free(self):
+        self._child_hold('import builtins\n'
+                         'class Half:\n'
+                         '    def __init__(self, fh): self.fh = fh\n'
+                         '    def __enter__(self): return self\n'
+                         '    def __exit__(self, *a): return False\n'
+                         '    def write(self, text): self.fh.write(text[: len(text) // 2]); self.fh.flush(); os._exit(0)\n'
+                         'def stop_open(path, *a, **k):\n'
+                         '    fh = builtins.open(path, *a, **k)\n'
+                         '    return Half(fh) if ".lock." in str(path) and str(path).endswith(".tmp") else fh\n'
+                         'safe_repository.open = stop_open\n'
+                         'h.__enter__()\n')
+        self.assertTrue(list((self.root / 'logs' / 'repository-locks').glob('*.lock.*.tmp')))  # half-written temp only
+        self._assert_free_after_stop()
+
+    def test_stop_before_owner_lock_publication_leaves_the_database_free(self):
+        self._child_hold('real_replace = os.replace\n'
+                         'def stop(src, dst):\n'
+                         '    if str(dst).endswith(".lock"): os._exit(0)\n'
+                         '    return real_replace(src, dst)\n'
+                         'safe_repository.os.replace = stop\n'
+                         'h.__enter__()\n')
+        self._assert_free_after_stop()
+
+    def test_stop_right_after_owner_lock_publication_is_reconcilable(self):
+        import safe_repository
+        self._child_hold('real_replace = os.replace\n'
+                         'def stop(src, dst):\n'
+                         '    real_replace(src, dst)\n'
+                         '    if str(dst).endswith(".lock"): os._exit(0)\n'
+                         'safe_repository.os.replace = stop\n'
+                         'h.__enter__()\n')
+        holder = safe_repository.db_lock_holder(self.root, 'demo-test')
+        record = self._holds()[-1]
+        self.assertEqual((holder['receipt'], holder['token']),
+                         (str(record), json.loads(record.read_text(encoding='utf-8'))['lock_token']))
+        code, output = self._repo_main('--reconcile', str(record), '--reason', 'checked: holder process gone, no 1cv8')
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+
+    # --- release: --wait checks real ownership; repeated --reconcile --------------------------
+    def test_stop_between_released_and_lock_removal_is_not_a_finished_release(self):
+        import safe_repository
+        self._child_hold('h.__enter__()\n'
+                         'safe_repository._release_owner = lambda *a: os._exit(0)\n'
+                         'h.__exit__(None, None, None)\n')
+        record = self._holds()[-1]
+        self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['state'], 'released')
+        self.assertIsNotNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        code, output = self._repo_main('--wait', str(record), '--max-wait', '0')
+        self.assertEqual(code, safe_repository.WAIT_STALE, output)
+        self.assertNotIn('"state": "released"', output)
+        code, output = self._unlock_via_entry_point()
+        self.assertIn('database is busy', output)
+        code, output = self._repo_main('--reconcile', str(record), '--reason', 'checked: holder process gone, no 1cv8')
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+
+    def test_stop_between_reconciled_and_lock_removal_is_reconciled_again(self):
+        import subprocess
+        import safe_repository
+        self._child_hold('h.__enter__()\nos._exit(0)\n')            # holder dies holding
+        record = self._holds()[-1]
+        r = subprocess.run([sys.executable, '-c',
+                            'import os, sys; sys.path.insert(0, sys.argv[1]); import safe_repository\n'
+                            'safe_repository._release_owner = lambda *a: os._exit(0)\n'
+                            'safe_repository.reconcile(sys.argv[2], sys.argv[3], "checked: no 1cv8 alive (1)")\n',
+                            str(SCRIPTS), str(self.root), str(record)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['state'], 'reconciled')
+        self.assertIsNotNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        code, output = self._repo_main('--wait', str(record), '--max-wait', '0')
+        self.assertEqual(code, safe_repository.WAIT_STALE, output)
+        code, output = self._repo_main('--reconcile', str(record), '--reason', 'checked again: no 1cv8 alive (2)')
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        self.assertEqual(len(json.loads(record.read_text(encoding='utf-8'))['reconciliations']), 2)
+        # a new owner is never touched by a reconcile of the old receipt
+        new = safe_repository.database_hold(self.root, 'demo-test', TASK, 'fixture: new owner')
+        new.__enter__()
+        self.addCleanup(new.__exit__, None, None, None)
+        code, output = self._repo_main('--reconcile', str(record), '--reason', 'checked again: no 1cv8 alive (3)')
+        self.assertEqual(code, 2, output)
+        self.assertEqual(safe_repository.db_lock_holder(self.root, 'demo-test')['token'], new.token)
+
+    # --- Designer outcome unknown: keep the database held ------------------------------------
+    def _assert_held_after_unknown(self, code=None, output=''):
+        import safe_repository
+        holder = safe_repository.db_lock_holder(self.root, 'demo-test')
+        self.assertIsNotNone(holder, output)
+        record = self._holds()[-1]
+        self.assertEqual(holder['receipt'], str(record))
+        self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['state'], 'outcome_unknown')
+        self.assertEqual(self.journal_run()['verifications'][-1]['state'], 'unknown')
+        self.assertNotIn('resolution', self.journal_run())
+        self.assertFalse(self.apply_json().exists())
+        c, out = self._unlock_via_entry_point()
+        self.assertIn('database is busy', out)
+        c, out = self.confirm()
+        self.assertBlocked(c, out, 'database is busy')
+        return record
+
+    def _reconcile_and_confirm(self, record):
+        import safe_repository
+        self._wait_gone()
+        code, out = self._repo_main('--reconcile', str(record), '--reason', 'checked: no 1cv8 for this base is alive')
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        code, out = self.confirm()
+        self.assertEqual(code, 0, out)
+
+    def test_keyboard_interrupt_during_the_point_dump_keeps_the_database_held(self):
+        self._infobase_state()
+        self._interrupted_run()
+
+        def interrupted(*a, **k):
+            Path(safe_apply.STAGE_MARKER).write_text('platform-started', encoding='utf-8')
+            raise KeyboardInterrupt
+        with patch.object(safe_apply, 'run_skill', side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            self.confirm()
+        record = self._assert_held_after_unknown()
+        self._reconcile_and_confirm(record)
+
+    def test_powershell_crash_with_a_surviving_designer_keeps_the_database_held(self):
+        self._infobase_state()
+        self._interrupted_run()
+        code, output = self.confirm(dump='orphan', hang_seconds='5')
+        self.assertBlocked(code, output, 'without confirming that the Designer finished')
+        self.assertTrue(_processes_referring(str(self.ib)))         # the Designer outlived its shell
+        record = self._assert_held_after_unknown()
+        self._reconcile_and_confirm(record)
 
     def test_stop_after_lock_is_released_by_reconcile(self):
         import safe_repository

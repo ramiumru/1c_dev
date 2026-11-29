@@ -183,6 +183,8 @@ try {
     $mainDir = Join-Path $work 'main'
     $tail = @('-listFile', (Q $objectsFile), '-Format', 'Hierarchical')
     $ok = Invoke-Step 'dump-main' ((Connection $false) + @('/DumpConfigToFiles', (Q $mainDir)) + $tail) ((Connection $true) + @('/DumpConfigToFiles', (Q $mainDir)) + $tail)
+    # Harness stage protocol: Start-Process -Wait returned — the Designer has finished
+    if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-finished') }
     foreach ($rel in $fileList) {
         $src = Join-Path $mainDir $rel
         if (Test-Path $src -PathType Leaf) {

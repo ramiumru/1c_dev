@@ -607,17 +607,28 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
                "timeout_seconds": STAGE_TIMEOUT_SECONDS, "state": "started"}
     run.setdefault("verifications", []).append(attempt)
     journal._save()
-    code = run_skill(VERIFY_SKILL, verify_args, skills_dir)
-    attempt.update(finished_at=_utc_now(), exit=code, signal=LAST_STAGE_SIGNAL)
-    if code == STAGE_TIMEOUT_EXIT:
-        # PowerShell was killed; the Designer it started may still be alive: keep the database held
-        hold.keep(f"point dump of run {run.get('run_id')} timed out after {STAGE_TIMEOUT_SECONDS} s; "
-                  "a 1cv8 Designer may still be running")
-        attempt["state"] = "unknown"
-        attempt["hold"] = str(hold.receipt_file.relative_to(root)).replace("\\", "/")
+    hold_rel = str(hold.receipt_file.relative_to(root)).replace("\\", "/")
+
+    def keep_hold(why: str) -> None:
+        # the Designer may still be alive: the database stays held until the operator check + --reconcile
+        hold.keep(f"point dump of run {run.get('run_id')}: {why}; a 1cv8 Designer may still be running")
+        attempt.update(state="unknown", hold=hold_rel, finished_at=attempt.get("finished_at") or _utc_now())
         journal._save()
-        return block("точечная выгрузка не завершилась за отведённое время; 1cv8 мог остаться. База "
-                     "остаётся занятой: убедитесь, что Designer по этой базе не работает, затем "
+
+    try:
+        code = run_skill(VERIFY_SKILL, verify_args, skills_dir)
+    except BaseException:                       # KeyboardInterrupt, SystemExit, ...: completion unknown
+        keep_hold("interrupted while the verification stage was running")
+        raise
+    attempt.update(finished_at=_utc_now(), exit=code, signal=LAST_STAGE_SIGNAL)
+    # Completion of the Designer is known only from the skill's own markers: "platform-finished"
+    # (Start-Process -Wait returned) or a refusal before launch ("ack" / "incompatible").
+    if LAST_STAGE_SIGNAL not in ("platform-finished", "ack", "incompatible"):
+        why = (f"timed out after {STAGE_TIMEOUT_SECONDS} s" if code == STAGE_TIMEOUT_EXIT
+               else f"PowerShell ended (exit {code}, signal {LAST_STAGE_SIGNAL}) without confirming that the Designer finished")
+        keep_hold(why)
+        return block(f"точечная выгрузка: {why}; 1cv8 мог остаться. База остаётся занятой: убедитесь, что "
+                     "Designer по этой базе не работает, затем "
                      f"python scripts/safe_repository.py --reconcile {hold.receipt_file} --reason \"<что проверено>\"")
     rows = compare_verified_files(snap_norm, config_src, evidence, files_rel)
     report = {}
@@ -626,7 +637,7 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
     except (OSError, ValueError):
         pass
     checked = [r for r in rows if "skipped" not in r]
-    complete = (code == 0 and LAST_STAGE_SIGNAL in ("platform-started", None) and report.get("completed") is True
+    complete = (code == 0 and LAST_STAGE_SIGNAL == "platform-finished" and report.get("completed") is True
                 and checked and all(r["equal"] for r in checked))
     attempt["files"] = rows
     attempt["state"] = "verified" if complete else "not_verified"
@@ -725,7 +736,7 @@ def run_skill(skill_name: str, ps_args: list[str], skills_dir: Path) -> int:
         if STAGE_MARKER:
             marker = Path(STAGE_MARKER)
             content = marker.read_text(encoding="utf-8-sig", errors="replace").strip() if marker.exists() else ""
-            LAST_STAGE_SIGNAL = content if content in ("ack", "platform-started") else "missing"
+            LAST_STAGE_SIGNAL = content if content in ("ack", "platform-started", "platform-finished") else "missing"
         if LAST_STAGE_SIGNAL == "missing":
             print(f"\n=== safe_apply: этап '{skill_name}' не прислал сигнал протокола (exit {r.returncode}) — "
                   "результат НЕ подтверждён, платформа могла запускаться ===")

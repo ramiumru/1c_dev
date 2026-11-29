@@ -160,15 +160,22 @@ python scripts/safe_apply.py --task <TASK-ID> --db <id> --confirm-applied
    owner-lock `logs/repository-locks/`, запись `pilot-control/<TASK>/repository-holds/<время>/
    receipt.json`) — от проверки захвата до записи `apply.json` и `resolution`. Пока она занята,
    `lock`/`unlock`/`commit`/`diff` по этой базе отказывают как busy; если база уже занята
-   операцией с хранилищем — отказ confirm-applied. Запись удержания (с токеном) пишется до
-   owner-lock: сбой записи или остановка между ними оставляют базу свободной; остановка после
-   owner-lock оставляет запись с тем же токеном — `--wait <receipt>` показывает `stale`,
-   освобождение — `--reconcile <receipt> --reason "..."`. Блокировка снимается автоматически при
-   штатном завершении и при любом отказе, включая отказ до запуска платформы. **Таймаут точечной
-   выгрузки** (Designer мог остаться жив) — исключение: блокировка и запись остаются
-   (`state: outcome_unknown`, `--wait` → `stale`), `apply.json` и `resolution` не пишутся,
-   `unlock`/`commit` и повтор confirm-applied по базе — busy до проверки оператором и
-   `--reconcile`. Завершённое удержание (`state: released`) для `--wait` терминально (exit 0);
+   операцией с хранилищем — отказ confirm-applied. Захват: под мьютексом базы сначала запись
+   удержания с токеном, затем owner-lock публикуется целиком (временный файл → `os.replace`).
+   Сбой или остановка до публикации, включая середину записи owner-lock, оставляют базу
+   свободной (`--wait` → `not_held`); после публикации блокировка читаема, токен совпадает с
+   записью, освобождение — `--reconcile <receipt> --reason "..."`. Освобождение: запись
+   `released` (или `reconciled`), затем удаление owner-lock; `--wait` сверяет запись с
+   фактическим владением и, пока owner-lock указывает на эту запись, отвечает `stale`, а не
+   «завершено»; повторный `--reconcile` по той же записи снимает такую блокировку и не трогает
+   нового владельца. Завершённое и освобождённое удержание (`released`) для `--wait` — exit 0.
+   **Исход Designer.** База освобождается автоматически, только если завершение известно:
+   навык записал `platform-finished` (`Start-Process -Wait` вернулся; даже при несовпадении
+   выгрузки) или отказал до запуска (`ack`). Таймаут, `KeyboardInterrupt`, аварийный выход
+   PowerShell после `platform-started` без `platform-finished` (Designer мог пережить оболочку)
+   — блокировка и запись остаются (`state: outcome_unknown`, `--wait` → `stale`), попытка в
+   журнале `unknown`, `apply.json` и `resolution` не пишутся, `unlock`/`commit` и повтор
+   confirm-applied — busy до проверки оператором и `--reconcile`;
 5. снимок: файлы source/spec/06/review читаются один раз (хеш как есть и без BOM/CRLF);
    профиль (`repository_support.profile`, fingerprint), файлы, объекты и хеши снимка
    совпадают со `scope`, записанным прогоном при старте. Прогон, записанный
