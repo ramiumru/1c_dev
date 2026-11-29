@@ -112,6 +112,7 @@ REQUIRED_FILES_SOURCE = [
     "core/scripts/platform_path.py",
     "core/scripts/test_v8path.py",
     "core/scripts/test_apply_batch.py",
+    "core/scripts/test_confirm_applied.py",
     "core/scripts/os_lock.py",
     "docs/experiments/repository-load-probe.ps1",
     "core/scripts/test_development_preflight.py",
@@ -179,6 +180,7 @@ REQUIRED_FILES_INSTALLED = [
     "scripts/platform_path.py",
     "scripts/test_v8path.py",
     "scripts/test_apply_batch.py",
+    "scripts/test_confirm_applied.py",
     "scripts/os_lock.py",
     "scripts/test_development_preflight.py",
     "scripts/development_preflight.py",
@@ -934,6 +936,16 @@ def check_apply_batch_regressions(rep: Report) -> None:
         rep.ok("apply-batch: repository connection line blocks update; stage timeout journaled as unknown")
     else:
         rep.error(f"apply-batch: {result.stdout[-1000:]} {result.stderr[-3000:]}")
+
+
+def check_confirm_applied_regressions(rep: Report) -> None:
+    scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
+    result = subprocess.run([sys.executable, str(scripts / "test_confirm_applied.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    if result.returncode == 0:
+        rep.ok("confirm-applied: interrupted apply closed only by main+DB configuration check; scope/profile/capture enforced")
+    else:
+        rep.error(f"confirm-applied: {result.stdout[-1000:]} {result.stderr[-3000:]}")
 
 
 def check_load_probe_masking(rep: Report) -> None:
@@ -3762,6 +3774,7 @@ def main() -> int:
     check_guard_hardening_regressions(rep)
     check_v8path_regressions(rep)
     check_apply_batch_regressions(rep)
+    check_confirm_applied_regressions(rep)
     check_load_probe_masking(rep)
     check_repository_setup_regressions(rep)
     check_repository_regressions(rep)
