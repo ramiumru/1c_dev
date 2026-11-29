@@ -189,7 +189,7 @@ def repository_load_args(repo: dict) -> list[str]:
 
 
 def run_guard(task: str, db: str, config_src: str, files_rel: list[str], project_root: str,
-              baseline: str = "unknown") -> int:
+              baseline: str = "unknown", op: str = "load-xml") -> int:
     """Запустить applier_guard.py для load-xml Partial."""
     guard = ROOT / "scripts" / "applier_guard.py"
     if not guard.exists():
@@ -199,7 +199,7 @@ def run_guard(task: str, db: str, config_src: str, files_rel: list[str], project
         sys.executable, str(guard),
         "--task", task,
         "--db", db,
-        "--op", "load-xml",
+        "--op", op,
         "--mode", "Partial",
         "--baseline", baseline,
         "--specs-dir", str(root_path / "specs"),
@@ -384,10 +384,12 @@ class ApplyJournal:
 
 # --- Confirmation of an already applied change after an interrupted run --------------------
 # A run whose load is confirmed but whose update outcome is unknown (shell killed, timeout,
-# budget) may still have applied the change. --confirm-applied closes such a run only after a
-# read-only check of the ACTUAL infobase: the task's files are dumped from the main
-# configuration and from the database configuration (DumpDBCfg -> temporary file IB) and every
-# one must equal the source. LoadConfigFromFiles / UpdateDBCfg are never repeated here.
+# budget). Publication to the repository takes objects from the MAIN configuration, so the
+# database configuration is neither required nor checked: --confirm-applied closes the run only
+# after a read-only point dump (DumpConfigToFiles -listFile <task objects>) of the main
+# configuration in which every task file equals the verified source snapshot. No
+# LoadConfigFromFiles / UpdateDBCfg, no backup, no DumpDBCfg / CF / DT, no temporary infobase.
+CONFIRM_METHOD = "main-configuration-verified-after-interrupted-apply"
 VERIFY_SKILL = "db-verify-applied"
 SCOPE_SERVICE_FILES = ("ConfigDumpInfo.xml", "VERSION")
 
@@ -450,9 +452,8 @@ def compare_verified_files(source_hashes: dict, config_src: str, evidence: Path,
             rows.append({"file": rel, "skipped": "service file, not part of a partial load"})
             continue
         row = {"file": rel, "source": source_hashes.get(prefix + rel),
-               "main": normalized_text_hash(evidence / "main" / rel),
-               "db": normalized_text_hash(evidence / "db" / rel)}
-        row["equal"] = bool(row["source"]) and row["source"] == row["main"] == row["db"]
+               "main": normalized_text_hash(evidence / "main" / rel)}
+        row["equal"] = bool(row["source"]) and row["source"] == row["main"]
         rows.append(row)
     return rows
 
@@ -522,7 +523,7 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
     files_rel = (normalize_files_for_powershell(config_src, plan_files) if normalize_files_for_powershell
                  else normalize_files(config_src, plan_files))
     # 3. spec, review and the rest of the guard
-    if run_guard(task, db_id, config_src, files_rel, str(root), baseline=str(args.baseline)) != 0:
+    if run_guard(task, db_id, config_src, files_rel, str(root), baseline=str(args.baseline), op="verify-loaded") != 0:
         return block("guard не пройден (spec/review/scope/окружение)")
     # 4. profile, scope and capture
     try:
@@ -596,15 +597,14 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
     if not complete:
         for r in checked:
             if not r["equal"]:
-                where = [k for k in ("main", "db") if r[k] != r["source"]]
-                print(f"  {r['file']}: не совпадает с исходником в {', '.join(where) or 'исходнике'}"
-                      f"{' (нет в выгрузке)' if any(r[k] is None for k in where) else ''}", file=sys.stderr)
+                print(f"  {r['file']}: не совпадает с исходником в основной конфигурации"
+                      f"{' (нет в выгрузке)' if r['main'] is None else ''}", file=sys.stderr)
         if code == STAGE_TIMEOUT_EXIT:
             return block("проверка не завершилась за отведённое время (процесс 1cv8 мог остаться; ИБ не менялась)")
         if LAST_STAGE_SIGNAL == "ack":
             return block(f"проверка отказала до запуска платформы (exit {code})")
-        return block("фактическое состояние не подтверждено: правка должна совпасть с исходником и в основной "
-                     "конфигурации, и в конфигурации БД")
+        return block("фактическое состояние не подтверждено: каждый файл задачи в основной конфигурации "
+                     "должен совпасть со сверенным исходником")
     # 6. the snapshot that passed the check must still be the current state
     try:
         again_raw, _ = read_snapshot(root, scope_paths(task, plan_files))
@@ -618,11 +618,12 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
         return block("во время сверки изменились " + (", ".join(moved) if moved else "профиль базы/хранилища")
                      + ": сверенный снимок больше не текущий")
     # 7. evidence first (bound to the verified snapshot), then the journal resolution
-    confirmation = {"method": "platform-verified-after-interrupted-apply", "run_id": run.get("run_id"),
+    confirmation = {"method": CONFIRM_METHOD, "run_id": run.get("run_id"),
                     "verified_at": attempt["finished_at"], "evidence": attempt["evidence"],
                     "scope_basis": basis, "lock_basis": str(Path(lock_basis).relative_to(root)).replace("\\", "/"),
-                    "checks": ["main configuration == sources", "database configuration == sources",
-                               "no process refers to the infobase", "guard", "profile", "scope", "capture"]}
+                    "checks": ["main configuration (point dump of task objects) == verified sources",
+                               "no process refers to the infobase", "guard", "profile", "scope", "capture"],
+                    "database_configuration": "not verified; not required for publication"}
     try:
         from repository_support import record_apply
         record_apply(root, task, db_id, plan_files, config_src, confirmation=confirmation,
@@ -631,10 +632,11 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
     except (OSError, ValueError) as exc:
         return block(f"запись evidence не удалась: {redact(str(exc))}")
     run["resolution"] = {"at": _utc_now(), "method": confirmation["method"], "evidence": attempt["evidence"],
-                         "reason": "основная конфигурация и конфигурация БД содержат версию файлов задачи из исходников",
+                         "reason": "основная конфигурация содержит сверенную версию файлов задачи; "
+                                   "конфигурация БД не проверялась (для помещения не требуется)",
                          "resolved_from_task": task}
     journal._save()
-    print(f"\n=== safe_apply: правка подтверждена по фактическому состоянию ИБ ({len(checked)} файл(ов)); "
+    print(f"\n=== safe_apply: правка подтверждена по основной конфигурации ИБ ({len(checked)} файл(ов)); "
           "LoadConfigFromFiles/UpdateDBCfg не повторялись. Дальше: свежий diff, затем помещение ===")
     return 0
 

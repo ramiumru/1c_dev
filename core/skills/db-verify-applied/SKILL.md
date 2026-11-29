@@ -12,12 +12,12 @@ allowed-tools:
 Навык не запускается напрямую: его вызывает `python scripts/safe_apply.py --task <TASK-ID> --db <id> --confirm-applied`
 (процедура — `rules/apply-procedure.md`, раздел «Подтверждение уже применённой правки»).
 
-Только чтение, `LoadConfigFromFiles` и `UpdateDBCfg` не выполняются:
+Только чтение основной конфигурации. Не выполняются `LoadConfigFromFiles`, `UpdateDBCfg`,
+`/DumpDBCfg`, выгрузка CF/DT, создание временных ИБ:
 
 1. отказ до запуска, если на этой машине есть процесс с этой ИБ в командной строке или процесс 1С с нечитаемой командной строкой;
-2. `/DumpConfigToFiles -listFile <объекты>` — основная конфигурация;
-3. `/DumpDBCfg` → `CREATEINFOBASE /UseTemplate` во временную файловую ИБ → `/DumpConfigToFiles` — конфигурация БД;
-4. копии файлов задачи из обеих выгрузок и `verify.json` — в `-EvidenceDir`; сравнение с исходниками выполняет `safe_apply`.
+2. `/DumpConfigToFiles -listFile <объекты задачи>` — точечная выгрузка основной конфигурации;
+3. копии файлов задачи из выгрузки (`main/`) и `verify.json` — в `-EvidenceDir`; сравнение с исходниками выполняет `safe_apply`.
 
 | Параметр | Описание |
 |----------|----------|

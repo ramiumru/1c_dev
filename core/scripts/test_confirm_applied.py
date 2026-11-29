@@ -134,9 +134,7 @@ class ConfirmAppliedTests(unittest.TestCase):
             dst.parent.mkdir(parents=True)
             shutil.copyfile(_skill_source(skill), dst)
         self._write(PLAN, '// fixture module v2\r\nПроцедура Демо() КонецПроцедуры\r\n')
-        self._write(f'specs/{TASK}/03_solution_spec.md', '# spec\n')
-        self._write(f'specs/{TASK}/06_change_report.md', '## Изменённые файлы\n- ' + PLAN + '\n')
-        self._write(f'pilot-control/{TASK}/review.md', 'verdict: approved\n')
+        self._write_sdd(TASK)
         self.capture = self.root / 'v8-calls.txt'
         self.env = patch.dict(os.environ, {'PWSH': shutil.which('pwsh'), 'TEMP': str(self.root / 'tmp'),
                                            'FAKE_V8_CAPTURE': str(self.capture), 'DEMO_DB_PASSWORD': DB_SECRET,
@@ -150,6 +148,20 @@ class ConfirmAppliedTests(unittest.TestCase):
             'lock_kind': 'acquire', 'started_at': '2026-11-01T00:00:00+00:00'})
 
     # --- fixture helpers ------------------------------------------------------------------
+    def _write_sdd(self, task, files=(PLAN,)):
+        """Approved spec, change report and independent review that the real applier_guard accepts."""
+        from scope_hash import compute_scope_hash
+        body = ('# Spec\n\n## Границы изменения\nТолько модуль Demo.\n\n## Затрагиваемые файлы\n'
+                + ''.join(f'- {f}\n' for f in files))
+        h = compute_scope_hash(body)
+        self._write(f'specs/{task}/03_solution_spec.md',
+                    '```yaml\nstatus: approved\nrisk: low\napproved_by: user\napproved_at: 2026-11-20T10:00:00+03:00\n'
+                    f'spec_version: 1\nscope_hash: {h}\n```\n' + body)
+        self._write(f'specs/{task}/06_change_report.md', f'```yaml\nspec_version: 1\nscope_hash: {h}\n```\n'
+                    '## Изменённые файлы\n' + ''.join(f'- {f}\n' for f in files))
+        self._write(f'pilot-control/{task}/review.md', '```yaml\nverdict: approved\nreviewed_by: 1c-reviewer\n'
+                    f'reviewed_at: 2026-11-20T11:00:00+03:00\nspec_version: 1\nscope_hash: {h}\n```\n')
+
     def _write(self, rel, text):
         path = self.root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -201,11 +213,14 @@ class ConfirmAppliedTests(unittest.TestCase):
         return journal
 
     def run_safe_apply(self, extra=(), guard=0, **modes):
+        """guard=None runs the real applier_guard against the SDD fixture."""
         argv = ['safe_apply.py', '--task', TASK, '--db', 'demo-test', '--project-root', str(self.root), *extra]
         out, err = io.StringIO(), io.StringIO()
         env = {f'FAKE_V8_{k.upper()}': v for k, v in modes.items()}
+        from contextlib import nullcontext
+        guard_patch = nullcontext() if guard is None else patch.object(safe_apply, 'run_guard', return_value=guard)
         with patch.dict(os.environ, env), patch.object(sys, 'argv', argv), \
-             patch.object(safe_apply, 'run_guard', return_value=guard), redirect_stdout(out), redirect_stderr(err):
+             guard_patch, redirect_stdout(out), redirect_stderr(err):
             code = safe_apply.main()
         return code, out.getvalue() + err.getvalue()
 
@@ -246,15 +261,14 @@ class ConfirmAppliedTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         new = self.calls()[before:]
         self.assertFalse(any('/LoadConfigFromFiles' in c or '/UpdateDBCfg' in c for c in new), new)
-        self.assertEqual(sum('/DumpConfigToFiles' in c for c in new), 2)
-        self.assertEqual(sum('/DumpDBCfg' in c for c in new), 1)
-        self.assertEqual(sum('CREATEINFOBASE' in c for c in new), 1)
+        self.assertEqual(sum('/DumpConfigToFiles' in c for c in new), 1)     # one point dump of the main configuration
+        self.assertEqual(len(new), 1, new)
         run = self.journal_run()
-        self.assertEqual(run['resolution']['method'], 'platform-verified-after-interrupted-apply')
+        self.assertEqual(run['resolution']['method'], safe_apply.CONFIRM_METHOD)
         self.assertEqual(run['verifications'][-1]['state'], 'verified')
         apply = json.loads((self.root / 'pilot-control' / TASK / 'repository' / 'apply.json').read_text(encoding='utf-8'))
         self.assertEqual(apply['confirmation']['run_id'], run['run_id'])
-        self.assertEqual(apply['method'], 'platform-verified-after-interrupted-apply')
+        self.assertEqual(apply['method'], safe_apply.CONFIRM_METHOD)
         self.assertIn('confirmed after interrupted run', self.publication())
         with self.assertRaisesRegex(ValueError, 'fresh diff'):  # diff → помещение: a fresh diff is still required
             repository_support.find_diff_receipt(self.root, TASK, self._repo_db(), OBJECTS)
@@ -272,12 +286,48 @@ class ConfirmAppliedTests(unittest.TestCase):
         for secret in (DB_SECRET, REPO_SECRET, REPO_SECRET.replace('"', '""'), REPO_USER):
             self.assertFalse(any(secret in t for t in texts), secret)
 
-    def test_database_configuration_without_the_change_blocks(self):
-        self._infobase_state(main=True, db=False)      # loaded, UpdateDBCfg never applied it
+    def test_main_configuration_without_the_change_blocks(self):
+        self._infobase_state(main=False, db=True)
         self._interrupted_run()
         code, output = self.confirm()
-        self.assertBlocked(code, output, 'не совпадает с исходником в db')
+        self.assertBlocked(code, output, 'не совпадает с исходником в основной конфигурации')
         self.assertEqual(self.journal_run()['verifications'][-1]['state'], 'not_verified')
+
+    # --- owner requirements 2026-11-29: main configuration only ------------------------------
+    FORBIDDEN = ('/LoadConfigFromFiles', '/UpdateDBCfg', '/DumpDBCfg', '/DumpCfg', '/DumpIB',
+                 'CREATEINFOBASE', '/UseTemplate')
+
+    def assertMainConfigurationOnly(self, calls):
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn('/DumpConfigToFiles', calls[0])
+        self.assertIn('-listFile', calls[0])               # point dump, never the whole configuration
+        self.assertFalse([c for c in calls for f in self.FORBIDDEN if f in c], calls)
+
+    def test_publication_without_database_update_backup_or_temporary_infobase(self):
+        # pilot: change loaded into the main configuration, db-update left "started", the database
+        # configuration does NOT have the change, no backup, no backup policy in the profile
+        self._infobase_state(main=True, db=False)
+        self._interrupted_run()
+        self.assertNotIn('backup_mode', self.db)
+        self.assertFalse((self.root / 'pilot-control' / TASK / 'backup.md').exists())
+        code, output = self.run_safe_apply(('--confirm-applied',), guard=None)   # real applier_guard
+        self.assertEqual(code, 0, output)
+        self.assertIn('verify-loaded', output)
+        self.assertMainConfigurationOnly(self.calls())
+        self.assertFalse(list(self.root.rglob('*.cf')) + list(self.root.rglob('*.dt')))
+        self.assertFalse(list(self.root.rglob('1Cv8.1CD')))
+        apply = json.loads(self.apply_json().read_text(encoding='utf-8'))
+        self.assertEqual(apply['confirmation']['database_configuration'], 'not verified; not required for publication')
+        self.assertIn('confirmed after interrupted run', self.publication())
+        evidence = self.root / apply['confirmation']['evidence']
+        self.assertFalse((evidence / 'db').exists())
+        self.assertTrue((evidence / 'main' / PLAN[len(SRC) + 1:]).is_file())
+
+    def test_backup_gate_still_applies_to_a_load(self):
+        # the read-only route does not switch the backup gate off for real loads
+        code, output = self.run_safe_apply(('--dry-run',), guard=None)
+        self.assertEqual(code, 1, output)
+        self.assertIn('backup.md отсутствует', output)
 
     def test_main_configuration_missing_the_module_blocks(self):
         self._infobase_state()
@@ -326,7 +376,7 @@ class ConfirmAppliedTests(unittest.TestCase):
         self._interrupted_run()
         extra = SRC + '/CommonModules/Other/Ext/Module.bsl'
         self._write(extra, '// other\n')
-        self._write(f'specs/{TASK}/06_change_report.md', f'## Изменённые файлы\n- {PLAN}\n- {extra}\n')
+        self._write_sdd(TASK, files=(PLAN, extra))
         code, output = self.confirm()
         self.assertBlocked(code, output, 'состав файлов/объектов задачи отличается')
 
@@ -352,10 +402,7 @@ class ConfirmAppliedTests(unittest.TestCase):
 
     def test_run_of_another_task_blocks(self):
         self._infobase_state()
-        for rel, text in ((f'specs/TASK-OTHER/06_change_report.md', '## Изменённые файлы\n- ' + PLAN + '\n'),
-                          (f'specs/TASK-OTHER/03_solution_spec.md', '# spec\n'),
-                          (f'pilot-control/TASK-OTHER/review.md', 'verdict: approved\n')):
-            self._write(rel, text)
+        self._write_sdd('TASK-OTHER')
         self._interrupted_run(task='TASK-OTHER')
         code, output = self.confirm()
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)

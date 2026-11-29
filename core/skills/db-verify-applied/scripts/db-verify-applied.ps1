@@ -1,19 +1,18 @@
-﻿# db-verify-applied v1.0 — read-only check of an already applied partial load (Harness)
+﻿# db-verify-applied v2.0 — read-only check of an already loaded change in the MAIN configuration (Harness)
 <#
 .SYNOPSIS
     Проверка фактического состояния ИБ после прерванного safe_apply (только чтение).
 
 .DESCRIPTION
-    Вызывается из safe_apply.py --confirm-applied. Ничего не загружает и не обновляет:
+    Вызывается из safe_apply.py --confirm-applied. Ничего не загружает и не обновляет,
+    конфигурацию БД не читает, CF/DT не выгружает, временных ИБ не создаёт:
       0. отказ до запуска платформы, если на этой машине есть процесс, в командной строке
-         которого упомянута эта ИБ (1cv8, PowerShell-раннер прошлого этапа и т.п.);
-      1. /DumpConfigToFiles -listFile <объекты>  — ОСНОВНАЯ конфигурация ИБ;
-      2. /DumpDBCfg <файл.cf>                   — КОНФИГУРАЦИЯ БД ИБ;
-      3. CREATEINFOBASE File=<временная> /UseTemplate <файл.cf> — временная файловая ИБ;
-      4. /DumpConfigToFiles -listFile <объекты>  — из временной ИБ (= конфигурация БД).
-    Файлы задачи из обеих выгрузок копируются в -EvidenceDir\main и -EvidenceDir\db,
-    результат шагов — в -EvidenceDir\verify.json. Сравнение с исходниками выполняет
-    safe_apply по этим копиям. Учётные данные в выводе и логах заменены на ***.
+         которого упомянута эта ИБ (1cv8, PowerShell-раннер прошлого этапа и т.п.), или
+         процесс 1С с нечитаемой командной строкой;
+      1. /DumpConfigToFiles -listFile <объекты задачи> — точечная выгрузка ОСНОВНОЙ конфигурации.
+    Файлы задачи из выгрузки копируются в -EvidenceDir\main, результат шага — в
+    -EvidenceDir\verify.json. Сравнение с исходниками выполняет safe_apply по этим копиям.
+    Учётные данные в выводе и логах заменены на ***.
 #>
 [CmdletBinding()]
 param(
@@ -176,30 +175,15 @@ $exitCode = 1
 try {
     # Harness stage protocol: the platform is launched now (read-only operations only)
     if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }
-    $mainDir = Join-Path $work 'main'; $dbDir = Join-Path $work 'db'
-    $cf = Join-Path $work 'dbcfg.cf'; $tempIb = Join-Path $work 'verify-ib'
+    $mainDir = Join-Path $work 'main'
     $tail = @('-listFile', (Q $objectsFile), '-Format', 'Hierarchical')
     $ok = Invoke-Step 'dump-main' ((Connection $false) + @('/DumpConfigToFiles', (Q $mainDir)) + $tail) ((Connection $true) + @('/DumpConfigToFiles', (Q $mainDir)) + $tail)
-    if ($ok) { $ok = Invoke-Step 'dump-dbcfg' ((Connection $false) + @('/DumpDBCfg', (Q $cf))) ((Connection $true) + @('/DumpDBCfg', (Q $cf))) }
-    if ($ok -and -not (Test-Path $cf)) { Write-Host '[error] /DumpDBCfg wrote no file' -ForegroundColor Red; $ok = $false }
-    if ($ok) {
-        $create = @('CREATEINFOBASE', "File=$(Q $tempIb)", '/UseTemplate', (Q $cf))
-        $ok = Invoke-Step 'create-temp' $create $create $false
-        if ($ok -and -not (Test-Path (Join-Path $tempIb '1Cv8.1CD'))) { Write-Host '[error] temporary infobase was not created' -ForegroundColor Red; $ok = $false }
-    }
-    if ($ok) {
-        $dumpDb = @('DESIGNER', '/F', (Q $tempIb), '/DumpConfigToFiles', (Q $dbDir)) + $tail
-        $ok = Invoke-Step 'dump-db' $dumpDb $dumpDb
-    }
-    foreach ($kind in 'main', 'db') {
-        $from = if ($kind -eq 'main') { $mainDir } else { $dbDir }
-        foreach ($rel in $fileList) {
-            $src = Join-Path $from $rel
-            if (Test-Path $src -PathType Leaf) {
-                $dst = Join-Path (Join-Path $EvidenceDir $kind) $rel
-                New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
-                Copy-Item -LiteralPath $src -Destination $dst -Force
-            }
+    foreach ($rel in $fileList) {
+        $src = Join-Path $mainDir $rel
+        if (Test-Path $src -PathType Leaf) {
+            $dst = Join-Path (Join-Path $EvidenceDir 'main') $rel
+            New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
+            Copy-Item -LiteralPath $src -Destination $dst -Force
         }
     }
     if ($ok) { $exitCode = 0 }
