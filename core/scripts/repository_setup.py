@@ -340,14 +340,23 @@ def main():
             planned = plan(Path.cwd(), db_id, updates)[3]
             attest = {k: v for k, v in planned['changes'].items()
                       if k in ('repository.binding_confirmed', 'repository.allow_write') and v is True}
+            operator = None
             if attest:
                 # the approval token is printed by plan: the agent sees it, so it is no proof of a human
-                operator_confirm.require(
+                operator = operator_confirm.require(
                     'подтвердить привязку ИБ к хранилищу / разрешить запись (repository_setup save)',
                     [f'база: {db_id}', f"хранилище: {planned['target']['repository'].get('path')}",
                      'изменения: ' + ', '.join(f'{k}={v}' for k, v in attest.items()),
                      'привязка проверена в Конфигураторе этой ИБ лично'])
             report = save(Path.cwd(), db_id, updates, approval)
+            if operator:
+                # stored outside the profile (a timestamp in the profile would change its fingerprint)
+                report['operator_confirmation'] = operator
+                audit = Path.cwd() / 'logs' / 'repository-setup' / 'operator-confirmations.jsonl'
+                audit.parent.mkdir(parents=True, exist_ok=True)
+                with open(audit, 'a', encoding='utf-8') as stream:
+                    stream.write(json.dumps(dict(operator, db=db_id, status=report['status'], changes=attest,
+                                                 approval_token=approval), ensure_ascii=False) + '\n')
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
     except operator_confirm.NotConfirmed as exc:

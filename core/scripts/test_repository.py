@@ -13,6 +13,9 @@ from unittest.mock import patch
 import repository_support as support
 import safe_repository as runner
 
+# --existing-change is an operator step (operator_confirm.py); library calls carry its record
+OPERATOR = {'by': 'operator-terminal', 'action': 'existing-change', 'at': '2026-11-30T00:00:00+00:00', 'os_user': 'fixture'}
+
 
 class RepositoryTests(unittest.TestCase):
     def setUp(self):
@@ -862,7 +865,7 @@ class PowerShellRepositoryTests(unittest.TestCase):
             self.assertEqual(runner.execute(self.root, 'test', 'lock', self.objects, self.task, intent='prepare'), 0)
             self.assertEqual(runner.execute(self.root, 'test', 'diff', self.objects, self.task, version=7), 0)
             self.assertEqual(runner.execute(self.root, 'test', 'commit', self.objects, self.task,
-                                           explicit_comment='Тест "кавычек"\nвторая строка', intent='publish', existing_change=True), 0)
+                                           explicit_comment='Тест "кавычек"\nвторая строка', intent='publish', existing_change=True, operator=OPERATOR), 0)
         receipts = list(support.receipt_root(self.root, self.task).glob('*/receipt.json'))
         self.assertEqual(len(receipts), 3)
         for path in support.receipt_root(self.root, self.task).rglob('*'):
@@ -871,6 +874,10 @@ class PowerShellRepositoryTests(unittest.TestCase):
         final = support.read_json(sorted(receipts)[-1])
         self.assertEqual(final['state'], 'succeeded')
         self.assertEqual(final['result']['committed'], self.objects)
+        self.assertEqual(final['operator_confirmation'], OPERATOR)   # stored in the commit receipt
+        with self.assertRaisesRegex(ValueError, 'operator confirmation record'):
+            runner.execute(self.root, 'test', 'commit', self.objects, self.task, summary='x', intent='publish',
+                           existing_change=True)
         with self.assertRaises(ValueError): support.find_lock_receipt(self.root, self.task, self.profile(), self.objects)
 
     def test_real_ps_background_diff_detaches_and_completes(self):
@@ -1075,7 +1082,7 @@ class PowerShellRepositoryTests(unittest.TestCase):
         with patch.dict(os.environ, {'REPO_FAKE_MODE': 'nochanges'}):
             self.assertEqual(runner.execute(self.root, 'test', 'diff', self.objects, self.task, version=7), 0)
             self.assertEqual(runner.execute(self.root, 'test', 'commit', self.objects, self.task,
-                                           summary='fixture', intent='publish', existing_change=True), 0)
+                                           summary='fixture', intent='publish', existing_change=True, operator=OPERATOR), 0)
         latest = support.read_json(sorted(support.receipt_root(self.root, self.task).glob('*/receipt.json'))[-1])
         self.assertEqual(latest['state'], 'no_changes')
         self.assertEqual(latest['result']['committed'], [])
@@ -1086,7 +1093,7 @@ class PowerShellRepositoryTests(unittest.TestCase):
         with patch.dict(os.environ, {'REPO_FAKE_MODE': 'ok', 'REPO_FAKE_ARGS': str(capture)}):
             self.assertEqual(runner.execute(self.root, 'test', 'diff', self.objects, self.task, version=7), 0)
             self.assertEqual(runner.execute(self.root, 'test', 'commit', self.objects, self.task,
-                                           summary='fixture', intent='publish', existing_change=True), 0)
+                                           summary='fixture', intent='publish', existing_change=True, operator=OPERATOR), 0)
         latest = support.read_json(sorted(support.receipt_root(self.root, self.task).glob('*/receipt.json'))[-1])
         self.assertTrue(latest['keep_locked_requested'])
         self.assertIn('-keepLocked', capture.read_text(encoding='utf-8-sig'))
@@ -1112,7 +1119,7 @@ class PowerShellRepositoryTests(unittest.TestCase):
         with patch.dict(os.environ, {'REPO_FAKE_MODE': 'silent'}):
             self.assertEqual(runner.execute(self.root, 'test', 'diff', self.objects, self.task, version=7), 0)
             self.assertEqual(runner.execute(self.root, 'test', 'commit', self.objects, self.task,
-                                           summary='fixture', intent='publish', existing_change=True), 1)
+                                           summary='fixture', intent='publish', existing_change=True, operator=OPERATOR), 1)
         latest = support.read_json(sorted(support.receipt_root(self.root, self.task).glob('*/receipt.json'))[-1])
         self.assertEqual(latest['state'], 'unverified')
 

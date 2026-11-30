@@ -51,11 +51,23 @@ Harness не имеет достоверного способа определи
   файлов (`python scripts/review_fingerprint.py --task <ID>`, алгоритм review-content-v1).
   Нет отпечатка или он не совпал → отказ до загрузки, нужен новый review.
 - safe_apply читает снимок файлов один раз после guard, сверяет его с review и записывает в
-  журнал (`scope.file_hashes`, `scope.review_content_hash`). После этапов файлы читаются
+  журнал (`scope.file_hashes`, `scope.review_content_hash`). Платформа загружает **этот
+  снимок**: файлы плана записываются из сверенных байтов в `logs/apply-snapshots/<TASK>-*/src`
+  (та же раскладка относительно configSrc), `db-load-xml` получает `-ConfigDir <снимок>` с тем же
+  `-Mode Partial -Files ...`. Служебный `ConfigDumpInfo.xml` копируется из configSrc и после
+  успешной загрузки возвращается туда (как при прежней загрузке из configSrc); снимок удаляется.
+  Работа частичной загрузки из такого каталога на реальной 8.3.27 подтверждается контрольной
+  попыткой на тестовой ИБ. После этапов файлы читаются
   снова: если они менялись во время apply, платформа могла загрузить любую версию — evidence
   (`apply.json`) не пишется, в журнале `sources_changed_during_apply`; дальше — вернуть
   проверенную версию или новый review и повторный apply. `apply.json` хранит именно
-  сверенный снимок и `review_content_hash`.
+  сверенный снимок, `review_content_hash` и `run_id` прогона.
+- Право на помещение принадлежит последнему прогону задачи по этой базе, который мог изменить
+  ИБ (загрузка запускалась; кроме подтверждённого отказа до запуска). Если у такого прогона нет
+  своего evidence (исходники менялись во время apply, ошибка записи `apply.json` после этапов,
+  неуспешный этап), прежний `apply.json` помещение не разрешает, даже если исходники вернули.
+  `apply.json` без `run_id` (записан до этого правила) действует, пока после него не было
+  прогона, который мог изменить ИБ.
 
 Переход для существующих задач:
 - новый apply со старым review.md без `content_hash` → отказ «нужен повторный review»; ревьюер
@@ -81,10 +93,22 @@ Harness не имеет достоверного способа определи
 | Действие | Команда пользователя в своём терминале |
 |---|---|
 | закрыть незавершённый apply | `python scripts/safe_apply.py --task <ID> --db <id> --resolve-unknown-outcome "<что проверено>"` |
-| high-risk apply при подтверждённом baseline | `python scripts/safe_apply.py --task <ID> --db <id> --baseline confirmed` |
+| high-risk apply при подтверждённом baseline | `python scripts/safe_apply.py --task <ID> --db <id> --baseline confirmed` (так же с `--confirm-applied`) |
 | освободить базу после проверки процессов | `python scripts/safe_repository.py --reconcile <receipt> --reason "<что проверено>"` |
 | помещение изменения вне Harness | `python scripts/safe_repository.py ... --operation commit ... --existing-change` |
 | подтвердить привязку ИБ к хранилищу / разрешить запись | `python scripts/repository_setup.py save --db <id> ... --binding-confirmed yes [--allow-write yes] --approve <token>` |
+
+Где хранится подтверждение (`confirmed_by` — кто, когда, учётная запись ОС, действие):
+- `--resolve-unknown-outcome` — `runs[].resolution.confirmed_by` в журнале apply;
+- `--baseline confirmed` — `runs[].baseline_confirmation` (apply) или
+  `runs[].verifications[].baseline_confirmation` и `apply.json.confirmation.baseline_confirmation`
+  (`--confirm-applied`); `--confirm-applied` без флага подтверждения не требует;
+- `--reconcile` — `reconciliations[].confirmed_by` в квитанции;
+- `--existing-change` — `operator_confirmation` в квитанции помещения (и вызов из библиотеки
+  без этой записи отклоняется);
+- `repository_setup save` с привязкой/записью — `operator_confirmation` в выводе и строка в
+  `logs/repository-setup/operator-confirmations.jsonl`; в профиль не пишется (иначе меняется
+  его хеш).
 
 Агент готовит команду, объясняет, что проверить, и ждёт результат. Сокращённые имена флагов
 скрипты не принимают. Граница по клиентам:

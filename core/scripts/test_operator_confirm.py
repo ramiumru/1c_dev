@@ -150,6 +150,16 @@ class AgentRoute(Fixture):
         self.assertNotIn('preflight guard', out)                 # refused before guard and any stage
         self.assertFalse(safe_apply.journal_path(self.root, TASK, 'demo-test').exists())
 
+    def test_baseline_confirmed_with_confirm_applied(self):
+        journal = self.pending_run()
+        before = journal.read_bytes()
+        code, out = run_cli('safe_apply.py', ['--task', TASK, '--db', 'demo-test', '--project-root', str(self.root),
+                                              '--confirm-applied', '--baseline', 'confirmed'], self.root)
+        self.assertEqual(code, safe_apply.OPERATOR_EXIT, out)
+        self.assertNotIn('preflight guard', out)                 # before the guard and any platform step
+        self.assertEqual(journal.read_bytes(), before)           # no verification attempt, no resolution
+        self.assertFalse((self.root / 'pilot-control' / TASK / 'repository-holds').exists())
+
     def test_abbreviated_options_are_not_accepted(self):
         self.pending_run()
         for flag in ('--resolve-unknown', '--resolve', '--base'):
@@ -237,6 +247,13 @@ class OperatorRoute(Fixture):
         self.assertEqual(code, 0, out)
         saved = json.loads(self.profile.read_text(encoding='utf-8'))['databases'][0]['repository']
         self.assertIs(saved['binding_confirmed'], True)
+        report = json.loads(out[out.index('{'):out.rindex('}') + 1])
+        self.assertEqual(report['operator_confirmation']['by'], 'operator-terminal')
+        audit = (self.root / 'logs' / 'repository-setup' / 'operator-confirmations.jsonl').read_text(encoding='utf-8')
+        entry = json.loads(audit.splitlines()[-1])
+        self.assertEqual((entry['db'], entry['status'], entry['changes']),
+                         ('demo-test', 'saved', {'repository.binding_confirmed': True}))
+        self.assertNotIn('operator', json.dumps(saved))          # never inside the profile (fingerprint)
 
 
 if __name__ == '__main__':

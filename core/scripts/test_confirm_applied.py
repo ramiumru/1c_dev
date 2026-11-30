@@ -54,10 +54,16 @@ mode = os.environ.get('FAKE_V8_' + stage.upper() + ('_TEMP' if temp else ''), 'o
 hang = float(os.environ.get('FAKE_V8_HANG_SECONDS', '30'))
 if stage == 'load':
     src = pathlib.Path(val('/LoadConfigFromFiles'))
+    tamper = os.environ.get('FAKE_V8_TAMPER')       # the working file is edited during the load ...
+    original = pathlib.Path(tamper).read_bytes() if tamper else None
+    if tamper:
+        pathlib.Path(tamper).write_bytes(b'// tampered while the platform was loading\n')
     for rel in pathlib.Path(val('-listFile')).read_text(encoding='utf-8-sig').splitlines():
         if rel.strip():
             dst = main / rel.strip(); dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src / rel.strip(), dst)
+            shutil.copyfile(src / rel.strip(), dst)  # what the loader saw under the actual -ConfigDir
+    if tamper:
+        pathlib.Path(tamper).write_bytes(original)   # ... and put back before safe_apply re-reads it
 elif stage == 'update':
     if mode in ('ok', 'hang_applied') and main.exists():
         shutil.copytree(main, dbcfg, dirs_exist_ok=True)

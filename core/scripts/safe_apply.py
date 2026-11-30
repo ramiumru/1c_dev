@@ -274,6 +274,26 @@ def unresolved_for_database(project_root: Path, db_id: str):
     return found
 
 
+NOT_LAUNCHED = ("failed_before_launch", "not_started")
+
+
+def latest_launched_run(project_root: Path, task: str, db_id: str):
+    """The latest run of this task on this database whose load could have changed the infobase
+    (any load stage except a confirmed refusal before launch / not started). None if there is none."""
+    candidates = []
+    for path in (journal_path(project_root, task, db_id), project_root / "pilot-control" / task / LEGACY_JOURNAL):
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        for run in data.get("runs", []):
+            if run.get("db") != db_id:
+                continue
+            load = [st for st in run.get("stages", []) if st.get("name") == "db-load-xml"]
+            if load and load[-1].get("outcome") not in NOT_LAUNCHED:
+                candidates.append(run)
+    return max(candidates, key=lambda r: str(r.get("started_at", ""))) if candidates else None
+
+
 def journal_path(project_root: Path, task: str, db_id: str) -> Path:
     import hashlib
     digest = hashlib.sha256(db_id.encode("utf-8")).hexdigest()[:16]
@@ -413,9 +433,9 @@ def _normalize(data: bytes) -> bytes:
     return data.replace(b"\r\n", b"\n")
 
 
-def read_snapshot(root: Path, paths: list[str]):
+def read_snapshot(root: Path, paths: list[str], blobs: dict = None):
     """One read per file: raw SHA-256 (evidence) and BOM/EOL-normalised SHA-256 (comparison with
-    platform dumps) of the SAME bytes. Missing file -> None."""
+    platform dumps) of the SAME bytes. Missing file -> None. blobs: filled with those bytes."""
     import hashlib
     raw, norm = {}, {}
     for rel in paths:
@@ -424,9 +444,58 @@ def read_snapshot(root: Path, paths: list[str]):
             data = path.read_bytes()
             raw[rel] = hashlib.sha256(data).hexdigest()
             norm[rel] = hashlib.sha256(_normalize(data)).hexdigest()
+            if blobs is not None:
+                blobs[rel] = data
         else:
             raw[rel] = norm[rel] = None
     return raw, norm
+
+
+LOAD_SERVICE_FILE = "ConfigDumpInfo.xml"
+
+
+def build_load_snapshot(root: Path, task: str, config_src: str, plan_files: list[str], blobs: dict) -> Path:
+    """Directory the platform loads from: exactly the plan files, written from the bytes that
+    matched the review (not re-read from configSrc), in the same layout relative to configSrc, so
+    db-load-xml keeps its usual partial-load list (-ConfigDir <snapshot> -Mode Partial -Files ...).
+    ConfigDumpInfo.xml of configSrc is copied as the platform's service file (-updateConfigDumpInfo
+    writes it); it is not part of the reviewed scope and never loaded as an object."""
+    import hashlib, uuid
+    prefix = config_src.replace("\\", "/").rstrip("/") + "/"
+    folder = root / "logs" / "apply-snapshots" / f"{task}-{uuid.uuid4().hex[:8]}"
+    src = folder / "src"
+    for rel in plan_files:
+        target = src / rel[len(prefix):]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(blobs[rel])
+        if hashlib.sha256(target.read_bytes()).hexdigest() != hashlib.sha256(blobs[rel]).hexdigest():
+            raise OSError(f"snapshot write mismatch: {rel}")
+    service = root / config_src / LOAD_SERVICE_FILE
+    if service.is_file() and not (src / LOAD_SERVICE_FILE).exists():
+        (src / LOAD_SERVICE_FILE).write_bytes(service.read_bytes())
+    return src
+
+
+def finish_load_snapshot(root: Path, config_src: str, snapshot_dir: Path, load_exit: int,
+                         plan_files: list[str] = ()) -> None:
+    """Keep the usual side effect of a partial load (updated ConfigDumpInfo.xml in configSrc)
+    and remove the snapshot copy of the sources."""
+    import shutil
+    service = snapshot_dir / LOAD_SERVICE_FILE
+    in_plan = (config_src.replace("\\", "/").rstrip("/") + "/" + LOAD_SERVICE_FILE) in plan_files
+    if load_exit == 0 and service.is_file() and not in_plan:
+        try:
+            (root / config_src / LOAD_SERVICE_FILE).write_bytes(service.read_bytes())
+        except OSError as exc:
+            print(f"WARN: {LOAD_SERVICE_FILE} не перенесён из снимка: {exc}", file=sys.stderr)
+    shutil.rmtree(snapshot_dir.parent, ignore_errors=True)
+
+
+def snapshot_config_dir(ps_args: list[str], snapshot_dir: Path) -> list[str]:
+    """Replace -ConfigDir <configSrc> by the snapshot directory."""
+    out = list(ps_args)
+    out[out.index("-ConfigDir") + 1] = str(snapshot_dir)
+    return out
 
 
 def scope_hashes(root: Path, paths: list[str]) -> dict:
@@ -650,6 +719,8 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
         return BUDGET_EXIT
     attempt = {"started_at": _utc_now(), "evidence": str(evidence.relative_to(root)).replace("\\", "/"),
                "timeout_seconds": STAGE_TIMEOUT_SECONDS, "state": "started"}
+    if getattr(args, "baseline_confirmation", None):
+        attempt["baseline_confirmation"] = args.baseline_confirmation
     run.setdefault("verifications", []).append(attempt)
     journal._save()
     hold_rel = str(hold.receipt_file.relative_to(root)).replace("\\", "/")
@@ -715,11 +786,13 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
                     "checks": ["main configuration (point dump of task objects) == verified sources",
                                "no process refers to the infobase", "guard", "profile", "scope", "capture"],
                     "database_configuration": "not verified; not required for publication"}
+    if getattr(args, "baseline_confirmation", None):
+        confirmation["baseline_confirmation"] = args.baseline_confirmation
     try:
         from repository_support import record_apply
         record_apply(root, task, db_id, plan_files, config_src, confirmation=confirmation,
                      snapshot={"profile_hash": current["profile_hash"], "file_hashes": snap_raw},
-                     review_content_hash=reviewed_hash)
+                     review_content_hash=reviewed_hash, run_id=run.get("run_id"))
         (evidence / "confirmation.json").write_text(json.dumps(confirmation, ensure_ascii=False, indent=2), encoding="utf-8")
     except (OSError, ValueError) as exc:
         return block(f"запись evidence не удалась: {redact(str(exc))}")
@@ -910,6 +983,18 @@ def _main(held: list) -> int:
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    # --baseline confirmed replaces the user's decision: operator terminal only, before EITHER
+    # executable branch (apply or --confirm-applied), before any resolution or platform start
+    args.baseline_confirmation = None
+    if str(getattr(args, "baseline", "unknown")) == "confirmed" and not args.dry_run:
+        try:
+            args.baseline_confirmation = operator_confirm.require(
+                "подтвердить baseline (--baseline confirmed)",
+                [f"база: {db_id}", f"задача: {task}",
+                 "конфигурация ИБ совместима с repository (baseline sync выполнен или подтверждён)"])
+        except operator_confirm.NotConfirmed as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return OPERATOR_EXIT
     # under the database lock: every task's journal of this workspace counts
     pending = unresolved_for_database(project_root_path, db_id)
     if args.confirm_applied:
@@ -965,17 +1050,7 @@ def _main(held: list) -> int:
         files_rel = normalize_files(config_src, plan_files)
     print(f"=== safe_apply: configSrc={config_src}, files={len(files_rel)} ===")
 
-    # 4a. --baseline confirmed replaces the user's decision: operator terminal only
-    baseline_confirmation = None
-    if str(getattr(args, "baseline", "unknown")) == "confirmed" and not args.dry_run:
-        try:
-            baseline_confirmation = operator_confirm.require(
-                "подтвердить baseline (--baseline confirmed)",
-                [f"база: {db_id}", f"задача: {task}",
-                 "конфигурация ИБ совместима с repository (baseline sync выполнен или подтверждён)"])
-        except operator_confirm.NotConfirmed as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return OPERATOR_EXIT
+    baseline_confirmation = args.baseline_confirmation
 
     # 5. Guard (load-xml Partial)
     guard_exit = run_guard(task, db_id, config_src, files_rel, project_root,
@@ -985,7 +1060,8 @@ def _main(held: list) -> int:
 
     # 5a. The snapshot that is checked against the review is the one loaded and recorded:
     # read once now; after the stages the files are read again (evidence only if unchanged).
-    snap_raw, _snap_norm = read_snapshot(project_root_path, scope_paths(task, plan_files))
+    snap_blobs = {}
+    snap_raw, _snap_norm = read_snapshot(project_root_path, scope_paths(task, plan_files), snap_blobs)
     reviewed_hash, review_error = check_reviewed_snapshot(project_root_path, task, plan_files, snap_raw)
     if review_error:
         print(f"ERROR: {review_error}. Загрузка не запускается.", file=sys.stderr)
@@ -1023,6 +1099,14 @@ def _main(held: list) -> int:
             print(f"ERROR repository profile for load: {redact(str(exc))}", file=sys.stderr)
             return 2
         ps_args_load += repository_load_args(repo_db["repository"])
+    # the platform reads the reviewed bytes, never the live configSrc
+    try:
+        snapshot_dir = build_load_snapshot(project_root_path, task, config_src, plan_files, snap_blobs)
+    except OSError as exc:
+        print(f"ERROR: снимок для загрузки не сформирован: {exc}", file=sys.stderr)
+        return 2
+    ps_args_load = snapshot_config_dir(ps_args_load, snapshot_dir)
+    scope["load_snapshot"] = str(snapshot_dir.relative_to(project_root_path)).replace("\\", "/")
     journal.begin_run(scope)
     if baseline_confirmation:
         journal.run["baseline_confirmation"] = baseline_confirmation
@@ -1033,6 +1117,7 @@ def _main(held: list) -> int:
         return BUDGET_EXIT
     journal.start("db-load-xml", STAGE_TIMEOUT_SECONDS)
     load_exit = run_skill("db-load-xml", ps_args_load, skills_dir)
+    finish_load_snapshot(project_root_path, config_src, snapshot_dir, load_exit, plan_files)
     load_outcome = journal.finish(load_exit, LAST_STAGE_SIGNAL)
     if load_outcome in ("failed_no_signal", "unconfirmed_without_launch") and load_exit == 0:
         load_exit = 1  # success needs exit 0 AND the platform-started signal
@@ -1081,7 +1166,7 @@ def _main(held: list) -> int:
         try:
             record_apply(project_root_path, task, db_id, plan_files, config_src,
                          snapshot={"profile_hash": scope["profile_hash"], "file_hashes": snap_raw},
-                         review_content_hash=reviewed_hash)
+                         review_content_hash=reviewed_hash, run_id=journal.run["run_id"])
         except (OSError, ValueError) as exc:
             print(f"ERROR: БД уже обновлена, но запись evidence не удалась: {exc}. "
                   "Не повторять apply автоматически; помещение требует диагностики.", file=sys.stderr)

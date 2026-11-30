@@ -254,8 +254,11 @@ def _runner_command(root, db, operation, objects, log, version, timeout, keep_lo
     return args
 
 
-def execute(root, db_id, operation, objects, task, summary='', explicit_comment='', intent='', dry_run=False, existing_change=False, task_ref='', title='', description='', version=None, background=False, refresh_of=None):
+def execute(root, db_id, operation, objects, task, summary='', explicit_comment='', intent='', dry_run=False, existing_change=False, task_ref='', title='', description='', version=None, background=False, refresh_of=None, operator=None):
     root = Path(root).resolve()
+    if existing_change and operator is None and operation == 'commit':
+        # library callers too: an explicit standalone publication needs the operator's record
+        raise ValueError('repository: --existing-change requires the operator confirmation record')
     db = profile(root, db_id, operation)
     objects = object_names(objects)
     if background and operation not in READ_OPS:
@@ -333,7 +336,8 @@ def execute(root, db_id, operation, objects, task, summary='', explicit_comment=
                        'lock_token': token, 'lock_file': str(lock_path),
                        'lock_kind': lock_kind, 'refresh_of': str(refresh_of) if refresh_of else None,
                        'binding_evidence': 'user-confirmed profile' if db['repository'].get('binding_confirmed') is True else 'unverified; status does not prove binding',
-                       'automatic_retry_allowed': False, 'verification': evidence, 'keep_locked_requested': keep_locked}
+                       'automatic_retry_allowed': False, 'verification': evidence, 'keep_locked_requested': keep_locked,
+                       'operator_confirmation': operator}
             if background:
                 receipt.update(mode='background', deadline_utc=datetime.fromtimestamp(
                     time.time() + timeout + RUNNER_GRACE_SECONDS, timezone.utc).isoformat())
@@ -840,13 +844,14 @@ def main():
             return reconcile(args.project_root, args.reconcile, args.reason, operator=operator)
         if not args.db or not args.operation:
             raise ValueError('repository: --db and --operation are required')
+        operator = None
         if args.existing_change:
             operator = operator_confirm.require(
                 'опубликовать изменение вне Harness (--existing-change)',
                 [f'база: {args.db}', f'операция: {args.operation}', f'объекты: {args.objects}'])
-            print(f"repository: --existing-change confirmed by the operator at {operator['at']}")
         return execute(args.project_root, args.db, args.operation, args.objects, args.task,
-                       args.summary, args.comment, args.intent, args.dry_run, args.existing_change, args.task_ref, args.title, args.description, args.version, args.background)
+                       args.summary, args.comment, args.intent, args.dry_run, args.existing_change, args.task_ref, args.title, args.description, args.version, args.background,
+                       operator=operator)
     except operator_confirm.NotConfirmed as exc:
         print(f'ERROR {exc}', file=sys.stderr)
         return 7

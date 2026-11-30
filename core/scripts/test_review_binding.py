@@ -54,8 +54,18 @@ class ReviewBinding(base.ConfirmAppliedTests):
         import safe_repository
         self.db['backup_mode'] = 'external'           # the backup gate is not what is tested here
         self._save_profile()
+        self.recapture()
         with patch.object(safe_repository, 'before_apply', return_value=None):
             return self.run_safe_apply(guard=None, **modes)
+
+    def recapture(self):
+        """The profile changed (backup_mode): the task's capture belongs to the new profile hash."""
+        import uuid
+        if not any(json.loads(p.read_text(encoding='utf-8')).get('profile_hash') ==
+                   repository_support.fingerprint(self._repo_db()) for p in self._repository_receipts()):
+            self._receipt('20261101T000001000000Z-' + uuid.uuid4().hex[:4], {
+                'operation': 'lock', 'state': 'succeeded', 'objects': OBJECTS, 'acquired_now': OBJECTS,
+                'lock_kind': 'acquire', 'started_at': '2026-11-01T00:00:01+00:00'})
 
     def guard_cli(self, op):
         r = subprocess.run([sys.executable, str(base.SCRIPTS / 'applier_guard.py'), '--task', TASK, '--db', 'demo-test',
@@ -213,12 +223,143 @@ class ReviewBinding(base.ConfirmAppliedTests):
             self.root, TASK, self._repo_db(), OBJECTS, False))
 
 
+class ReviewBindingFollowUp(ReviewBinding):
+    """Review of b9928fd: reviewed bytes are what the platform loads; publication follows the
+    latest run that may have changed the base; --baseline confirmed on both branches."""
+
+    OPERATOR = {'by': 'operator-terminal', 'action': 'fixture', 'at': '2026-11-30T00:00:00+00:00', 'os_user': 'fixture'}
+
+    def reviewed_bytes(self):
+        return (self.root / PLAN).read_bytes()
+
+    # --- 1. the loader reads the reviewed snapshot, not the live configSrc --------------------
+    def test_loader_sees_only_reviewed_bytes_while_the_working_file_flips(self):
+        self.write_sdd()
+        reviewed = self.reviewed_bytes()
+        code, out = self.apply_real_guard(tamper=str(self.root / PLAN))
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.root / PLAN).read_bytes(), reviewed)            # put back by the fake loader
+        load = next(eval(c) for c in self.calls() if '/LoadConfigFromFiles' in c)
+        config_dir = Path(load[load.index('/LoadConfigFromFiles') + 1])
+        self.assertNotEqual(config_dir.resolve(), (self.root / SRC).resolve())
+        self.assertIn('apply-snapshots', str(config_dir))
+        loaded = self.ib / '.fake-main' / PLAN[len(SRC) + 1:]
+        self.assertEqual(loaded.read_bytes(), reviewed)                         # never the tampered bytes
+        self.assertFalse(config_dir.exists())                                   # snapshot removed
+        self.assertEqual(json.loads(self.apply_json().read_text(encoding='utf-8'))['file_hashes'][PLAN],
+                         __import__('hashlib').sha256(reviewed).hexdigest())
+
+    # --- 2. publication follows the latest run that may have changed the base --------------------
+    def commit_entry(self):
+        import io
+        import safe_repository
+        from contextlib import redirect_stdout, redirect_stderr
+        argv = ['safe_repository.py', '--project-root', str(self.root), '--db', 'demo-test', '--operation', 'commit',
+                '--objects', ','.join(OBJECTS), '--task', TASK, '--intent', 'publish', '--summary', 'fixture']
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', argv), redirect_stdout(out), redirect_stderr(err):
+            code = safe_repository.main()
+        return code, out.getvalue() + err.getvalue()
+
+    def first_good_apply(self):
+        self.write_sdd()
+        code, out = self.apply_real_guard()
+        self.assertEqual(code, 0, out)
+        self.assertIn('unchanged Harness apply', repository_support.check_publication_evidence(
+            self.root, TASK, self._repo_db(), OBJECTS, False))
+        return json.loads(self.apply_json().read_text(encoding='utf-8'))['run_id']
+
+    def assertPublicationRefused(self, old_run):
+        with self.assertRaisesRegex(ValueError, 'later run'):
+            repository_support.check_publication_evidence(self.root, TASK, self._repo_db(), OBJECTS, False)
+        code, out = self.commit_entry()
+        self.assertEqual(code, 2, out)
+        self.assertIn(old_run, out)
+        self.assertFalse([c for c in self.calls() if 'ConfigurationRepositoryCommit' in c])
+
+    def test_sources_changed_in_a_later_apply_then_restored(self):
+        old_run = self.first_good_apply()
+        reviewed = self.reviewed_bytes()
+        real = safe_apply.run_skill
+
+        def load_then_edit(name, args, skills_dir):
+            code = real(name, args, skills_dir)
+            if name == 'db-load-xml':
+                self._write(PLAN, '// edited while the second apply was running\n')
+            return code
+        with patch.object(safe_apply, 'run_skill', side_effect=load_then_edit):
+            code, out = self.apply_real_guard()
+        self.assertEqual(code, 1, out)
+        (self.root / PLAN).write_bytes(reviewed)                                # sources back as before
+        self.assertPublicationRefused(old_run)
+
+    def test_evidence_write_failure_after_successful_stages(self):
+        old_run = self.first_good_apply()
+        with patch.object(repository_support, 'record_apply', side_effect=OSError('disk full (fixture)')):
+            code, out = self.apply_real_guard()
+        self.assertEqual(code, 1, out)
+        self.assertIn('запись evidence не удалась', out)
+        self.assertPublicationRefused(old_run)
+
+    def test_historical_record_without_run_id(self):
+        self.write_sdd()
+        repository_support.record_apply(self.root, TASK, 'demo-test', [PLAN], SRC)   # old format, no run_id
+        self.assertIn('unchanged', repository_support.check_publication_evidence(
+            self.root, TASK, self._repo_db(), OBJECTS, False))
+        journal = safe_apply.ApplyJournal(self.root, TASK, 'demo-test')      # a refused-before-launch run
+        journal.begin_run(); journal.start('db-load-xml', 540); journal.finish(2, 'ack')
+        self.assertIn('unchanged', repository_support.check_publication_evidence(
+            self.root, TASK, self._repo_db(), OBJECTS, False))
+        import time
+        time.sleep(0.05)
+        journal.begin_run(); journal.start('db-load-xml', 540); journal.finish(0, 'platform-started')
+        journal.start('db-update', 540); journal.finish(0, 'platform-started')    # later run, launched
+        with self.assertRaisesRegex(ValueError, 'predates run'):
+            repository_support.check_publication_evidence(self.root, TASK, self._repo_db(), OBJECTS, False)
+
+    # --- 3. --baseline confirmed on both executable branches --------------------------------------
+    def test_baseline_confirmed_recorded_for_apply_and_confirm_applied(self):
+        self.write_sdd()
+        with patch.object(safe_apply.operator_confirm, 'require', return_value=self.OPERATOR) as require:
+            code, out = self.apply_real_guard_args('--baseline', 'confirmed')
+        self.assertEqual(code, 0, out)
+        require.assert_called_once()
+        self.assertEqual(self.journal_run()['baseline_confirmation'], self.OPERATOR)
+        # an interrupted run, confirmed with the flag
+        self._infobase_state()
+        self._interrupted_run()
+        with patch.object(safe_apply.operator_confirm, 'require', return_value=self.OPERATOR) as require:
+            code, out = self.run_safe_apply(('--confirm-applied', '--baseline', 'confirmed'), guard=None)
+        self.assertEqual(code, 0, out)
+        require.assert_called_once()
+        self.assertEqual(self.journal_run()['verifications'][-1]['baseline_confirmation'], self.OPERATOR)
+        self.assertEqual(json.loads(self.apply_json().read_text(encoding='utf-8'))['confirmation']['baseline_confirmation'],
+                         self.OPERATOR)
+
+    def test_confirm_applied_without_the_flag_needs_no_operator(self):
+        self.write_sdd()
+        self._infobase_state()
+        self._interrupted_run()
+        with patch.object(safe_apply.operator_confirm, 'require', side_effect=AssertionError('no operator step')):
+            code, out = self.run_safe_apply(('--confirm-applied',), guard=None)
+        self.assertEqual(code, 0, out)
+
+    def apply_real_guard_args(self, *extra):
+        import safe_repository
+        self.db['backup_mode'] = 'external'
+        self._save_profile()
+        self.recapture()
+        with patch.object(safe_repository, 'before_apply', return_value=None):
+            return self.run_safe_apply(extra, guard=None)
+
+
 def load_tests(loader, tests, pattern):
     """Only the tests defined here; the fixture's own tests run in test_confirm_applied."""
     suite = unittest.TestSuite()
-    for name in sorted(vars(ReviewBinding)):
-        if name.startswith('test_'):
-            suite.addTest(ReviewBinding(name))
+    for cls in (ReviewBinding, ReviewBindingFollowUp):
+        for name in sorted(vars(cls)):
+            if name.startswith('test_'):
+                suite.addTest(cls(name))
     return suite
 
 

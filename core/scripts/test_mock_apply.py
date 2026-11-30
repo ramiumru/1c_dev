@@ -14,7 +14,8 @@ JSONL журнал внутри TemporaryDirectory. Требует Windows Power
 4. Ошибка update: вызваны load и update в порядке, exit ненулевой.
 5. Нет повторных или лишних вызовов.
 6. -InfoBasePath в обоих вызовах равен точному пути тестовой базы.
-7. load получает точные -ConfigDir, -Mode Partial, -Files.
+7. load получает -ConfigDir снимка (logs/apply-snapshots/...), -Mode Partial, точные -Files;
+   загрузчик читает по этому -ConfigDir согласованные байты файла.
 8. load и update получают точное -UserName Администратор.
 9. Параметры пароля отсутствуют.
 10. backup_mode: external не требует backup.md.
@@ -147,10 +148,17 @@ if (Test-Path $logFile) {{
     $existing = Get-Content $logFile -Encoding UTF8 -ErrorAction SilentlyContinue
     if ($existing) {{ $seq = @($existing).Count + 1 }}
 }}
+$seen = $null
+$cd = [array]::IndexOf($args, '-ConfigDir'); $fl = [array]::IndexOf($args, '-Files')
+if ($cd -ge 0 -and $fl -ge 0) {{
+    $p = Join-Path $args[$cd + 1] $args[$fl + 1]
+    if (Test-Path -LiteralPath $p) {{ $seen = [System.IO.File]::ReadAllText($p) }}
+}}
 $entry = @{{
     sequence = $seq
     skill = '{skill_name}'
     args = @($args)
+    seen = $seen
 }}
 $json = $entry | ConvertTo-Json -Compress -Depth 3
 $json | Out-File -FilePath $logFile -Encoding UTF8 -Append
@@ -337,9 +345,13 @@ def main() -> int:
             results.append(("load -InfoBasePath exact", load_ib == expected_ib_path, f"got={load_ib}"))
             results.append(("update -InfoBasePath exact", update_ib == expected_ib_path, f"got={update_ib}"))
 
-            # -ConfigDir exact
-            load_cd = get_arg_value(load_call, "-ConfigDir")
-            results.append(("load -ConfigDir exact", load_cd == "projects/collector/src", f"got={load_cd}"))
+            # -ConfigDir: the reviewed snapshot, not the live configSrc; the loader read the reviewed bytes
+            load_cd = get_arg_value(load_call, "-ConfigDir") or ""
+            results.append(("load -ConfigDir is the reviewed snapshot",
+                             "apply-snapshots" in load_cd.replace("\\", "/") and load_cd.replace("\\", "/").endswith("/src"),
+                             f"got={load_cd}"))
+            results.append(("loader saw the reviewed bytes", (load_call.get("seen") or "").replace("\r\n", "\n") == "// test\n",
+                            f"got={load_call.get('seen')!r}"))
 
             # -Mode Partial
             load_mode = get_arg_value(load_call, "-Mode")
