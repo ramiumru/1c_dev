@@ -525,8 +525,13 @@ def check_latest_run(root, task, db_id, entry, path):
     import sys
     from datetime import datetime, timezone
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from safe_apply import latest_launched_run
+    from safe_apply import latest_launched_run, evidence_run_problem
     latest = latest_launched_run(Path(root), task, db_id)
+    if entry.get('run_id'):
+        # new format: the record must point at an existing run that established it
+        problem = evidence_run_problem(Path(root), task, db_id, entry['run_id'], entry.get('confirmation'))
+        if problem:
+            raise ValueError(f'repository: apply evidence cannot be confirmed: {problem}; publication blocked')
     if latest is None:
         return
     if entry.get('run_id'):

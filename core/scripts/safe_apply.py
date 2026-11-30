@@ -277,6 +277,36 @@ def unresolved_for_database(project_root: Path, db_id: str):
 NOT_LAUNCHED = ("failed_before_launch", "not_started")
 
 
+def _task_runs(project_root: Path, task: str, db_id: str) -> list:
+    runs = []
+    for path in (journal_path(project_root, task, db_id), project_root / "pilot-control" / task / LEGACY_JOURNAL):
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            runs += [r for r in data.get("runs", []) if r.get("db") == db_id]
+    return runs
+
+
+def evidence_run_problem(project_root: Path, task: str, db_id: str, run_id: str, confirmation=None) -> str:
+    """'' when run run_id of this task/database exists and established what apply.json claims:
+    load and update succeeded with unchanged sources, or (confirm-applied) its resolution is the
+    same confirmation. Otherwise the reason."""
+    found = [r for r in _task_runs(project_root, task, db_id) if r.get("run_id") == run_id]
+    if not found:
+        return f"run {run_id} is not in the apply journal of this task/database"
+    run = found[-1]
+    if run.get("sources_changed_during_apply"):
+        return f"run {run_id} recorded a source change during apply"
+    if confirmation:
+        resolution = run.get("resolution") or {}
+        if resolution.get("method") != confirmation.get("method") or resolution.get("evidence") != confirmation.get("evidence"):
+            return f"run {run_id} has no matching confirm-applied resolution"
+        return ""
+    stages = {st.get("name"): st.get("outcome") for st in run.get("stages", [])}
+    if stages.get("db-load-xml") != "succeeded" or stages.get("db-update") != "succeeded":
+        return f"run {run_id} did not complete load and update ({stages})"
+    return ""
+
+
 def latest_launched_run(project_root: Path, task: str, db_id: str):
     """The latest run of this task on this database whose load could have changed the infobase
     (any load stage except a confirmed refusal before launch / not started). None if there is none."""
@@ -476,19 +506,57 @@ def build_load_snapshot(root: Path, task: str, config_src: str, plan_files: list
     return src
 
 
-def finish_load_snapshot(root: Path, config_src: str, snapshot_dir: Path, load_exit: int,
-                         plan_files: list[str] = ()) -> None:
-    """Keep the usual side effect of a partial load (updated ConfigDumpInfo.xml in configSrc)
-    and remove the snapshot copy of the sources."""
+# Load outcomes after which no Designer started by this stage can still be running:
+# the platform finished (PowerShell returned from Start-Process -Wait) or was proven not started.
+LOAD_ENDED = ("succeeded", "failed_after_launch", "failed_before_launch", "unconfirmed_without_launch")
+
+
+def remove_load_snapshot(root: Path, snapshot_rel: str) -> bool:
     import shutil
+    if not snapshot_rel:
+        return False
+    folder = (root / snapshot_rel).parent
+    if folder.parent != (root / "logs" / "apply-snapshots") or not folder.exists():
+        return False
+    shutil.rmtree(folder, ignore_errors=True)
+    return True
+
+
+def settle_load_snapshot(journal, root: Path, config_src: str, snapshot_dir: Path, outcome: str,
+                         plan_files: list[str] = ()) -> None:
+    """The snapshot lives until the load outcome is established. Ended -> ConfigDumpInfo.xml goes
+    back to configSrc only after a confirmed successful load, then the snapshot is removed.
+    Unknown (timeout, no protocol signal) -> the Designer may still read it: kept, referenced in
+    the journal until the run is resolved (--resolve-unknown-outcome / --confirm-applied)."""
+    if outcome not in LOAD_ENDED:
+        journal.run["load_snapshot_state"] = f"kept: load outcome {outcome}"
+        journal._save()
+        return
     service = snapshot_dir / LOAD_SERVICE_FILE
     in_plan = (config_src.replace("\\", "/").rstrip("/") + "/" + LOAD_SERVICE_FILE) in plan_files
-    if load_exit == 0 and service.is_file() and not in_plan:
+    if outcome == "succeeded" and service.is_file() and not in_plan:
         try:
             (root / config_src / LOAD_SERVICE_FILE).write_bytes(service.read_bytes())
         except OSError as exc:
             print(f"WARN: {LOAD_SERVICE_FILE} не перенесён из снимка: {exc}", file=sys.stderr)
-    shutil.rmtree(snapshot_dir.parent, ignore_errors=True)
+    remove_load_snapshot(root, journal.run.get("scope", {}).get("load_snapshot", ""))
+    journal.run["load_snapshot_state"] = f"removed: load {outcome}"
+    journal._save()
+
+
+def release_resolved_snapshots(journal) -> None:
+    """After an operator/platform-confirmed resolution: drop kept snapshots of resolved runs.
+    Only files are removed; nothing is loaded."""
+    changed = False
+    root = journal.path.parent.parent.parent
+    for run in journal.data.get("runs", []):
+        state = str(run.get("load_snapshot_state", ""))
+        if run.get("resolution") and state.startswith("kept"):
+            remove_load_snapshot(root, run.get("scope", {}).get("load_snapshot", ""))
+            run["load_snapshot_state"] = "removed: run resolved"
+            changed = True
+    if changed and not journal.legacy:
+        journal._save()
 
 
 def snapshot_config_dir(ps_args: list[str], snapshot_dir: Path) -> list[str]:
@@ -801,6 +869,7 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
                                    "конфигурация БД не проверялась (для помещения не требуется)",
                          "resolved_from_task": task}
     journal._save()
+    release_resolved_snapshots(journal)
     print(f"\n=== safe_apply: правка подтверждена по основной конфигурации ИБ ({len(checked)} файл(ов)); "
           "LoadConfigFromFiles/UpdateDBCfg не повторялись. Дальше: свежий diff, затем помещение ===")
     return 0
@@ -1027,6 +1096,7 @@ def _main(held: list) -> int:
                 return OPERATOR_EXIT
             for journal_with_pending in {id(j): j for j, _r, _w in pending}.values():
                 journal_with_pending.resolve(args.resolve_unknown_outcome.strip(), by_task=task, operator=operator)
+                release_resolved_snapshots(journal_with_pending)
             journal = ApplyJournal(project_root_path, task, db_id)  # re-read: resolutions were written
 
     # 2. Прочитать файлы из 06_change_report.md через общий парсер
@@ -1107,18 +1177,25 @@ def _main(held: list) -> int:
         return 2
     ps_args_load = snapshot_config_dir(ps_args_load, snapshot_dir)
     scope["load_snapshot"] = str(snapshot_dir.relative_to(project_root_path)).replace("\\", "/")
-    journal.begin_run(scope)
-    if baseline_confirmation:
-        journal.run["baseline_confirmation"] = baseline_confirmation
-        journal._save()
+    try:
+        journal.begin_run(scope)
+        if baseline_confirmation:
+            journal.run["baseline_confirmation"] = baseline_confirmation
+            journal._save()
+    except (OSError, ValueError):
+        remove_load_snapshot(project_root_path, scope["load_snapshot"])  # nothing was started
+        raise
     STAGE_TIMEOUT_SECONDS = stage_budget("db-load-xml")
     if not STAGE_TIMEOUT_SECONDS:
         journal.skip("db-load-xml", "shell budget exhausted before start")
+        remove_load_snapshot(project_root_path, scope["load_snapshot"])
+        journal.run["load_snapshot_state"] = "removed: not started (shell budget)"
+        journal._save()
         return BUDGET_EXIT
     journal.start("db-load-xml", STAGE_TIMEOUT_SECONDS)
     load_exit = run_skill("db-load-xml", ps_args_load, skills_dir)
-    finish_load_snapshot(project_root_path, config_src, snapshot_dir, load_exit, plan_files)
     load_outcome = journal.finish(load_exit, LAST_STAGE_SIGNAL)
+    settle_load_snapshot(journal, project_root_path, config_src, snapshot_dir, load_outcome, plan_files)
     if load_outcome in ("failed_no_signal", "unconfirmed_without_launch") and load_exit == 0:
         load_exit = 1  # success needs exit 0 AND the platform-started signal
     if load_exit == STAGE_TIMEOUT_EXIT:

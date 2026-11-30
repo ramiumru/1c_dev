@@ -353,10 +353,133 @@ class ReviewBindingFollowUp(ReviewBinding):
             return self.run_safe_apply(extra, guard=None)
 
 
+class SnapshotLifecycle(ReviewBindingFollowUp):
+    """Review of 6f0845c: the snapshot lives until the load outcome is established; new-format
+    apply.json must point at an existing run that established it."""
+
+    SERVICE = SRC + '/ConfigDumpInfo.xml'
+
+    def setUp(self):
+        super().setUp()
+        self._write(self.SERVICE, '<ConfigDumpInfo old/>')
+        self.write_sdd()
+
+    def snapshots(self):
+        return sorted((self.root / 'logs' / 'apply-snapshots').glob('*/src'))
+
+    def snapshot_ref(self):
+        return self.journal_run()['scope']['load_snapshot']
+
+    def loads(self):
+        return sum('/LoadConfigFromFiles' in c for c in self.calls())
+
+    # --- 1. snapshot lifecycle ------------------------------------------------------------------
+    def test_success_moves_the_service_file_and_removes_the_snapshot(self):
+        code, out = self.apply_real_guard()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.snapshots(), [])
+        self.assertEqual(self.journal_run()['load_snapshot_state'], 'removed: load succeeded')
+        self.assertIn('updated="by-load"', (self.root / self.SERVICE).read_text(encoding='utf-8'))
+
+    def test_timeout_keeps_the_snapshot_until_the_run_is_resolved(self):
+        with patch.object(safe_apply, 'stage_timeout_seconds', return_value=3):
+            code, out = self.apply_real_guard(load='hang', hang_seconds='6')
+        self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, out)
+        kept = self.root / self.snapshot_ref()
+        self.assertTrue(kept.is_dir())                                          # the Designer may read it
+        self.assertEqual(self.journal_run()['load_snapshot_state'], 'kept: load outcome unknown')
+        self.assertEqual((self.root / self.SERVICE).read_text(encoding='utf-8'), '<ConfigDumpInfo old/>')
+        # a plain retry is refused and leaves it alone
+        code, out = self.apply_real_guard()
+        self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, out)
+        self.assertTrue(kept.is_dir())
+        # the operator's resolution removes it; nothing is loaded by that (guard stops the new apply)
+        self._wait_gone()
+        loads = self.loads()
+        with patch.object(safe_apply.operator_confirm, 'require', return_value=self.OPERATOR):
+            code, out = self.run_safe_apply(('--resolve-unknown-outcome', 'operator: no 1cv8, state checked'), guard=1)
+        self.assertEqual(code, 1, out)
+        self.assertFalse(kept.exists())
+        self.assertEqual(self.loads(), loads)
+        runs = json.loads(safe_apply.journal_path(self.root, TASK, 'demo-test').read_text(encoding='utf-8'))['runs']
+        self.assertEqual(runs[0]['load_snapshot_state'], 'removed: run resolved')
+        self.assertEqual((self.root / self.SERVICE).read_text(encoding='utf-8'), '<ConfigDumpInfo old/>')
+
+    def test_exit_zero_with_ack_is_a_proven_non_launch(self):
+        script = self.root / '.kilo/skills/db-load-xml/scripts/db-load-xml.ps1'
+        script.write_text("# HARNESS_STAGE_PROTOCOL: 1\n"
+                          "if ($env:HARNESS_STAGE_MARKER) { [IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'ack') }\n"
+                          "exit 0\n", encoding='utf-8-sig')
+        code, out = self.apply_real_guard()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.journal_run()['stages'][0]['outcome'], 'unconfirmed_without_launch')
+        self.assertEqual(self.snapshots(), [])
+        self.assertEqual(self.journal_run()['load_snapshot_state'], 'removed: load unconfirmed_without_launch')
+        self.assertEqual((self.root / self.SERVICE).read_text(encoding='utf-8'), '<ConfigDumpInfo old/>')
+
+    def test_budget_exhausted_before_the_load(self):
+        from test_apply_batch import _clock
+        with patch.object(safe_apply.time, 'monotonic', side_effect=_clock(0.0, 200.0)):
+            code, out = self.apply_real_guard_args('--shell-budget-seconds', '250')
+        self.assertEqual(code, safe_apply.BUDGET_EXIT, out)
+        self.assertEqual(self.loads(), 0)
+        self.assertEqual(self.snapshots(), [])
+        self.assertEqual(self.journal_run()['load_snapshot_state'], 'removed: not started (shell budget)')
+
+    def test_confirm_applied_after_an_update_timeout_loads_nothing(self):
+        with patch.object(safe_apply, 'stage_timeout_seconds', return_value=3):
+            code, out = self.apply_real_guard(update='hang_applied', hang_seconds='5')
+        self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, out)
+        self.assertEqual(self.journal_run()['load_snapshot_state'], 'removed: load succeeded')
+        self._wait_gone()
+        loads = self.loads()
+        code, out = self.run_safe_apply(('--confirm-applied',), guard=None)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.loads(), loads)
+        self.assertEqual(self.snapshots(), [])
+
+    # --- 2. new-format apply.json must point at an existing run ------------------------------------
+    def test_new_format_without_its_run_is_refused(self):
+        run_id = self.first_good_apply()
+        safe_apply.journal_path(self.root, TASK, 'demo-test').unlink()          # journal lost
+        with self.assertRaisesRegex(ValueError, f'run {run_id} is not in the apply journal'):
+            repository_support.check_publication_evidence(self.root, TASK, self._repo_db(), OBJECTS, False)
+        code, out = self.commit_entry()
+        self.assertEqual(code, 2, out)
+        self.assertIn('cannot be confirmed', out)
+
+    def test_new_format_with_an_unestablished_run_is_refused(self):
+        run_id = self.first_good_apply()
+        path = safe_apply.journal_path(self.root, TASK, 'demo-test')
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['runs'][-1]['stages'][-1]['outcome'] = 'unknown'
+        data['runs'][-1]['resolution'] = {'reason': 'fixture'}                   # resolved, not established
+        path.write_text(json.dumps(data), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'did not complete load and update'):
+            repository_support.check_publication_evidence(self.root, TASK, self._repo_db(), OBJECTS, False)
+        code, out = self.commit_entry()
+        self.assertEqual(code, 2, out)
+
+    def test_old_format_without_journal_stays_valid(self):
+        repository_support.record_apply(self.root, TASK, 'demo-test', [PLAN], SRC)   # no run_id, no journal
+        self.assertIn('unchanged', repository_support.check_publication_evidence(
+            self.root, TASK, self._repo_db(), OBJECTS, False))
+
+    def test_old_format_after_its_own_earlier_run_stays_valid(self):
+        journal = safe_apply.ApplyJournal(self.root, TASK, 'demo-test')
+        journal.begin_run(); journal.start('db-load-xml', 540); journal.finish(0, 'platform-started')
+        journal.start('db-update', 540); journal.finish(0, 'platform-started')
+        import time
+        time.sleep(0.05)
+        repository_support.record_apply(self.root, TASK, 'demo-test', [PLAN], SRC)   # written after that run
+        self.assertIn('unchanged', repository_support.check_publication_evidence(
+            self.root, TASK, self._repo_db(), OBJECTS, False))
+
+
 def load_tests(loader, tests, pattern):
     """Only the tests defined here; the fixture's own tests run in test_confirm_applied."""
     suite = unittest.TestSuite()
-    for cls in (ReviewBinding, ReviewBindingFollowUp):
+    for cls in (ReviewBinding, ReviewBindingFollowUp, SnapshotLifecycle):
         for name in sorted(vars(cls)):
             if name.startswith('test_'):
                 suite.addTest(cls(name))

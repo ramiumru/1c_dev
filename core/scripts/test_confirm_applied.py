@@ -54,6 +54,10 @@ mode = os.environ.get('FAKE_V8_' + stage.upper() + ('_TEMP' if temp else ''), 'o
 hang = float(os.environ.get('FAKE_V8_HANG_SECONDS', '30'))
 if stage == 'load':
     src = pathlib.Path(val('/LoadConfigFromFiles'))
+    if mode == 'hang':
+        time.sleep(hang)
+    if '-updateConfigDumpInfo' in args:            # the platform rewrites the service file in -ConfigDir
+        (src / 'ConfigDumpInfo.xml').write_text('<ConfigDumpInfo updated="by-load"/>', encoding='utf-8')
     tamper = os.environ.get('FAKE_V8_TAMPER')       # the working file is edited during the load ...
     original = pathlib.Path(tamper).read_bytes() if tamper else None
     if tamper:
