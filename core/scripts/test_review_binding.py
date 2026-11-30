@@ -407,7 +407,7 @@ class SnapshotLifecycle(ReviewBindingFollowUp):
 
     def test_exit_zero_with_ack_is_a_proven_non_launch(self):
         script = self.root / '.kilo/skills/db-load-xml/scripts/db-load-xml.ps1'
-        script.write_text("# HARNESS_STAGE_PROTOCOL: 1\n"
+        script.write_text("# HARNESS_STAGE_PROTOCOL: 1\n# HARNESS_LOAD_FINISH_SIGNAL: 1\n"
                           "if ($env:HARNESS_STAGE_MARKER) { [IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'ack') }\n"
                           "exit 0\n", encoding='utf-8-sig')
         code, out = self.apply_real_guard()
@@ -476,10 +476,85 @@ class SnapshotLifecycle(ReviewBindingFollowUp):
             self.root, TASK, self._repo_db(), OBJECTS, False))
 
 
+class LoadFinishProof(SnapshotLifecycle):
+    """Review of 2ce5fc1: the end of the platform process is proven separately from its start."""
+
+    SHELL_EXITS_9 = (
+        "# HARNESS_STAGE_PROTOCOL: 1\n# HARNESS_LOAD_FINISH_SIGNAL: 1\n"
+        "param([string]$V8Path, [string]$InfoBasePath, [string]$InfoBaseServer, [string]$InfoBaseRef,\n"
+        "  [string]$UserName, [string]$UserNameEnv, [string]$PasswordEnv, [string]$ConfigDir, [string]$Mode,\n"
+        "  [string]$Files, [string]$Extension, [string]$RepositoryPath, [string]$RepositoryUserEnv,\n"
+        "  [string]$RepositoryPasswordEnv)\n"
+        "if ($env:HARNESS_STAGE_MARKER) { [IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'ack') }\n"
+        "if ($env:HARNESS_STAGE_MARKER) { [IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }\n"
+        "Start-Process -FilePath $env:FAKE_CHILD_PY -ArgumentList @($env:FAKE_CHILD_SCRIPT, '/F', $InfoBasePath)"
+        " -RedirectStandardOutput (Join-Path $env:TEMP 'child.out') -RedirectStandardError (Join-Path $env:TEMP 'child.err')\n"
+        "exit 9\n")
+
+    def test_shell_exits_9_while_the_designer_child_lives(self):
+        script = self.root / '.kilo/skills/db-load-xml/scripts/db-load-xml.ps1'
+        script.write_text(self.SHELL_EXITS_9, encoding='utf-8-sig')
+        child = self.root / 'designer_child.py'
+        child.write_text('import time\ntime.sleep(5)\n', encoding='utf-8')
+        with patch.dict('os.environ', {'FAKE_CHILD_PY': sys.executable, 'FAKE_CHILD_SCRIPT': str(child)}):
+            code, out = self.apply_real_guard()
+        alive = base._processes_referring(str(self.ib))
+        self.assertTrue(alive, 'the child must outlive the shell for this scenario')
+        self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, out)
+        self.assertIn('без сигнала platform-finished', out)
+        stage = self.journal_run()['stages'][0]
+        self.assertEqual((stage['outcome'], stage['exit'], stage['signal']), ('unknown', 9, 'platform-started'))
+        kept = self.root / self.snapshot_ref()
+        self.assertTrue(kept.is_dir())
+        self.assertEqual(self.journal_run()['load_snapshot_state'], 'kept: load outcome unknown')
+        self.assertEqual((self.root / self.SERVICE).read_text(encoding='utf-8'), '<ConfigDumpInfo old/>')
+        self.assertFalse([c for c in self.calls() if '/UpdateDBCfg' in c])     # no automatic continuation
+        code, out = self.apply_real_guard()
+        self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, out)
+        self.assertTrue(kept.is_dir())
+
+    def test_runner_stopped_before_kept_was_recorded(self):
+        # the journal has scope.load_snapshot and a started load, but no load_snapshot_state
+        rel = 'logs/apply-snapshots/TASK-DEMO-stopped/src'
+        (self.root / rel / 'CommonModules').mkdir(parents=True)
+        journal = safe_apply.ApplyJournal(self.root, TASK, 'demo-test')
+        journal.begin_run({'files': [PLAN], 'load_snapshot': rel})
+        journal.start('db-load-xml', 540)                                       # runner stopped here
+        code, out = self.apply_real_guard()
+        self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, out)
+        self.assertTrue((self.root / rel).is_dir())                             # unknown: kept
+        with patch.object(safe_apply.operator_confirm, 'require', return_value=self.OPERATOR):
+            code, out = self.run_safe_apply(('--resolve-unknown-outcome', 'operator: no 1cv8, state checked'), guard=1)
+        self.assertEqual(code, 1, out)
+        self.assertFalse((self.root / rel).parent.exists())
+        self.assertEqual(self.journal_run()['load_snapshot_state'], 'removed: run resolved')
+        self.assertEqual(self.loads(), 0)                                       # cleanup loads nothing
+
+    def test_failed_removal_is_recorded_and_retried(self):
+        import shutil
+        with patch.object(shutil, 'rmtree', side_effect=OSError('file locked (fixture)')):
+            code, out = self.apply_real_guard()
+        self.assertEqual(code, 0, out)                                          # the apply itself succeeded
+        run = self.journal_run()
+        self.assertEqual(run['load_snapshot_state'], 'remove_failed: load succeeded')
+        self.assertIn('file locked', run['load_snapshot_error'])
+        self.assertTrue((self.root / run['scope']['load_snapshot']).is_dir())
+        self.assertIn('не удалён', out)
+        self.assertIn('updated="by-load"', (self.root / self.SERVICE).read_text(encoding='utf-8'))
+        loads = self.loads()
+        code, out = self.run_safe_apply(guard=1)                                # next call retries, guard stops it
+        self.assertEqual(code, 1, out)
+        run = json.loads(safe_apply.journal_path(self.root, TASK, 'demo-test').read_text(encoding='utf-8'))['runs'][0]
+        self.assertEqual(run['load_snapshot_state'], 'removed: retry')
+        self.assertNotIn('load_snapshot_error', run)
+        self.assertEqual(self.snapshots(), [])
+        self.assertEqual(self.loads(), loads)
+
+
 def load_tests(loader, tests, pattern):
     """Only the tests defined here; the fixture's own tests run in test_confirm_applied."""
     suite = unittest.TestSuite()
-    for cls in (ReviewBinding, ReviewBindingFollowUp, SnapshotLifecycle):
+    for cls in (ReviewBinding, ReviewBindingFollowUp, SnapshotLifecycle, LoadFinishProof):
         for name in sorted(vars(cls)):
             if name.startswith('test_'):
                 suite.addTest(cls(name))

@@ -236,6 +236,11 @@ BUSY_EXIT = 5
 STAGE_MARKER = None      # file the skill writes: "ack" at its start, "platform-started" before 1cv8
 LAST_STAGE_SIGNAL = None # after a real run_skill: "ack" | "platform-started" | "missing" | "incompatible"
 STAGE_PROTOCOL_TOKEN = "HARNESS_STAGE_PROTOCOL: 1"
+# db-load-xml writes "platform-finished" after the platform process returned (Start-Process -Wait /
+# ibcmd WaitForExit). "platform-started" plus a PowerShell exit does NOT prove that: a Designer may
+# outlive its shell. A load skill without this marker is refused before it runs.
+LOAD_FINISH_TOKEN = "HARNESS_LOAD_FINISH_SIGNAL: 1"
+REQUIRED_SKILL_TOKENS = {"db-load-xml": (LOAD_FINISH_TOKEN,)}
 INCOMPATIBLE_EXIT = 6
 UNRESOLVED_EXIT = 3
 OPERATOR_EXIT = 7  # a step that needs the operator's own terminal was requested by an agent
@@ -414,8 +419,10 @@ class ApplyJournal:
         self.run["stages"].append({"name": name, "outcome": "not_started", "reason": reason, "at": _utc_now()})
         self._save()
 
-    def finish(self, code: int, signal=None) -> str:
-        """signal: None = untracked (test doubles); otherwise the stage marker content."""
+    def finish(self, code: int, signal=None, require_finish: bool = False) -> str:
+        """signal: None = untracked (test doubles); otherwise the stage marker content.
+        require_finish: the skill reports "platform-finished"; "platform-started" without it means
+        the shell ended while the platform process may still run -> unknown."""
         self.stage["finished_at"] = _utc_now()
         self.stage["exit"] = code
         self.stage["signal"] = signal
@@ -423,6 +430,8 @@ class ApplyJournal:
             outcome = "unknown"
         elif signal == "missing":
             outcome = "failed_no_signal"       # no protocol signal at all: nothing is confirmed
+        elif require_finish and signal == "platform-started":
+            outcome = "unknown"                # shell ended, platform end not proven (may outlive it)
         elif code == 0 and signal == "ack":
             outcome = "unconfirmed_without_launch"  # "success" without platform-started: not success
         elif code == 0:
@@ -511,15 +520,37 @@ def build_load_snapshot(root: Path, task: str, config_src: str, plan_files: list
 LOAD_ENDED = ("succeeded", "failed_after_launch", "failed_before_launch", "unconfirmed_without_launch")
 
 
-def remove_load_snapshot(root: Path, snapshot_rel: str) -> bool:
+def remove_load_snapshot(root: Path, snapshot_rel: str):
+    """(removed, error). removed is True only when the snapshot folder really is absent."""
     import shutil
     if not snapshot_rel:
-        return False
+        return True, ""
     folder = (root / snapshot_rel).parent
-    if folder.parent != (root / "logs" / "apply-snapshots") or not folder.exists():
-        return False
-    shutil.rmtree(folder, ignore_errors=True)
-    return True
+    if folder.parent != (root / "logs" / "apply-snapshots"):
+        return False, f"путь снимка вне logs/apply-snapshots: {snapshot_rel}"
+    error = ""
+    if folder.exists():
+        try:
+            shutil.rmtree(folder)
+        except OSError as exc:
+            error = str(exc)
+    if folder.exists():
+        return False, error or "каталог остался"
+    return True, ""
+
+
+def _record_removal(run: dict, root: Path, reason: str) -> bool:
+    rel = run.get("scope", {}).get("load_snapshot", "")
+    removed, error = remove_load_snapshot(root, rel)
+    if removed:
+        run["load_snapshot_state"] = f"removed: {reason}"
+        run.pop("load_snapshot_error", None)
+    else:
+        run["load_snapshot_state"] = f"remove_failed: {reason}"
+        run["load_snapshot_error"] = error
+        print(f"WARN: снимок загрузки {rel} не удалён ({error}). Путь сохранён в журнале; повторная "
+              "очистка — при следующем safe_apply по этой задаче и базе.", file=sys.stderr)
+    return removed
 
 
 def settle_load_snapshot(journal, root: Path, config_src: str, snapshot_dir: Path, outcome: str,
@@ -539,22 +570,32 @@ def settle_load_snapshot(journal, root: Path, config_src: str, snapshot_dir: Pat
             (root / config_src / LOAD_SERVICE_FILE).write_bytes(service.read_bytes())
         except OSError as exc:
             print(f"WARN: {LOAD_SERVICE_FILE} не перенесён из снимка: {exc}", file=sys.stderr)
-    remove_load_snapshot(root, journal.run.get("scope", {}).get("load_snapshot", ""))
-    journal.run["load_snapshot_state"] = f"removed: load {outcome}"
+    _record_removal(journal.run, root, f"load {outcome}")
     journal._save()
 
 
 def release_resolved_snapshots(journal) -> None:
-    """After an operator/platform-confirmed resolution: drop kept snapshots of resolved runs.
-    Only files are removed; nothing is loaded."""
+    """Remove the snapshots that nothing can read any more; nothing is loaded.
+    - resolved runs (operator --resolve-unknown-outcome / --confirm-applied) — also when the runner
+      stopped before it recorded "kept" (snapshot referenced, stage started, no state);
+    - runs whose load ended or never started but whose earlier removal failed (retry).
+    Unresolved runs with an unknown load outcome keep their snapshot."""
     changed = False
     root = journal.path.parent.parent.parent
     for run in journal.data.get("runs", []):
         state = str(run.get("load_snapshot_state", ""))
-        if run.get("resolution") and state.startswith("kept"):
-            remove_load_snapshot(root, run.get("scope", {}).get("load_snapshot", ""))
-            run["load_snapshot_state"] = "removed: run resolved"
-            changed = True
+        if not run.get("scope", {}).get("load_snapshot") or state.startswith("removed"):
+            continue
+        load = [st for st in run.get("stages", []) if st.get("name") == "db-load-xml"]
+        ended = bool(load) and load[-1].get("outcome") in LOAD_ENDED + ("not_started",)
+        if run.get("resolution"):
+            reason = "run resolved"
+        elif state.startswith("remove_failed") and (ended or not load):
+            reason = "retry"
+        else:
+            continue
+        _record_removal(run, root, reason)
+        changed = True
     if changed and not journal.legacy:
         journal._save()
 
@@ -888,13 +929,14 @@ def run_skill(skill_name: str, ps_args: list[str], skills_dir: Path) -> int:
     env = None
     if STAGE_MARKER:
         try:
-            compatible = STAGE_PROTOCOL_TOKEN in skill_script.read_text(encoding="utf-8-sig", errors="replace")
+            text = skill_script.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
-            compatible = False
-        if not compatible:
+            text = ""
+        missing = [t for t in (STAGE_PROTOCOL_TOKEN,) + REQUIRED_SKILL_TOKENS.get(skill_name, ()) if t not in text]
+        if missing:
             LAST_STAGE_SIGNAL = "incompatible"
             print(f"\n=== safe_apply: этап '{skill_name}' НЕ запущен: навык {skill_script} не поддерживает "
-                  f"протокол этапов ({STAGE_PROTOCOL_TOKEN}) — обновите Harness; платформа не запускалась ===",
+                  f"протокол этапов ({', '.join(missing)}) — обновите Harness; платформа не запускалась ===",
                   flush=True)
             return INCOMPATIBLE_EXIT
         marker = Path(STAGE_MARKER)
@@ -928,6 +970,9 @@ def run_skill(skill_name: str, ps_args: list[str], skills_dir: Path) -> int:
         if LAST_STAGE_SIGNAL == "missing":
             print(f"\n=== safe_apply: этап '{skill_name}' не прислал сигнал протокола (exit {r.returncode}) — "
                   "результат НЕ подтверждён, платформа могла запускаться ===")
+        elif LAST_STAGE_SIGNAL == "platform-started" and skill_name in REQUIRED_SKILL_TOKENS:
+            print(f"\n=== safe_apply: этап '{skill_name}' завершился (exit {r.returncode}) без сигнала "
+                  "platform-finished — завершение платформы НЕ подтверждено ===")
         elif r.returncode == 0 and LAST_STAGE_SIGNAL == "ack":
             print(f"\n=== safe_apply: этап '{skill_name}' вернул exit 0 без сигнала platform-started — "
                   "результат НЕ подтверждён ===")
@@ -1098,6 +1143,8 @@ def _main(held: list) -> int:
                 journal_with_pending.resolve(args.resolve_unknown_outcome.strip(), by_task=task, operator=operator)
                 release_resolved_snapshots(journal_with_pending)
             journal = ApplyJournal(project_root_path, task, db_id)  # re-read: resolutions were written
+    if not args.dry_run:
+        release_resolved_snapshots(journal)  # retry of a failed snapshot removal; loads nothing
 
     # 2. Прочитать файлы из 06_change_report.md через общий парсер
     specs_dir = project_root_path / "specs"
@@ -1188,14 +1235,18 @@ def _main(held: list) -> int:
     STAGE_TIMEOUT_SECONDS = stage_budget("db-load-xml")
     if not STAGE_TIMEOUT_SECONDS:
         journal.skip("db-load-xml", "shell budget exhausted before start")
-        remove_load_snapshot(project_root_path, scope["load_snapshot"])
-        journal.run["load_snapshot_state"] = "removed: not started (shell budget)"
+        _record_removal(journal.run, project_root_path, "not started (shell budget)")
         journal._save()
         return BUDGET_EXIT
     journal.start("db-load-xml", STAGE_TIMEOUT_SECONDS)
     load_exit = run_skill("db-load-xml", ps_args_load, skills_dir)
-    load_outcome = journal.finish(load_exit, LAST_STAGE_SIGNAL)
+    load_outcome = journal.finish(load_exit, LAST_STAGE_SIGNAL, require_finish=True)
     settle_load_snapshot(journal, project_root_path, config_src, snapshot_dir, load_outcome, plan_files)
+    if load_outcome == "unknown" and load_exit != STAGE_TIMEOUT_EXIT:
+        print(f"=== safe_apply: load-xml — PowerShell завершился (exit {load_exit}) без сигнала "
+              "platform-finished: Designer мог остаться; снимок сохранён, update НЕ запускался, "
+              "продолжение — после сверки ===")
+        return UNRESOLVED_EXIT
     if load_outcome in ("failed_no_signal", "unconfirmed_without_launch") and load_exit == 0:
         load_exit = 1  # success needs exit 0 AND the platform-started signal
     if load_exit == STAGE_TIMEOUT_EXIT:
