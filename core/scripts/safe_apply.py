@@ -189,7 +189,7 @@ def repository_load_args(repo: dict) -> list[str]:
 
 
 def run_guard(task: str, db: str, config_src: str, files_rel: list[str], project_root: str,
-              baseline: str = "unknown") -> int:
+              baseline: str = "unknown", op: str = "load-xml") -> int:
     """Запустить applier_guard.py для load-xml Partial."""
     guard = ROOT / "scripts" / "applier_guard.py"
     if not guard.exists():
@@ -199,7 +199,7 @@ def run_guard(task: str, db: str, config_src: str, files_rel: list[str], project
         sys.executable, str(guard),
         "--task", task,
         "--db", db,
-        "--op", "load-xml",
+        "--op", op,
         "--mode", "Partial",
         "--baseline", baseline,
         "--specs-dir", str(root_path / "specs"),
@@ -384,10 +384,16 @@ class ApplyJournal:
 
 # --- Confirmation of an already applied change after an interrupted run --------------------
 # A run whose load is confirmed but whose update outcome is unknown (shell killed, timeout,
-# budget) may still have applied the change. --confirm-applied closes such a run only after a
-# read-only check of the ACTUAL infobase: the task's files are dumped from the main
-# configuration and from the database configuration (DumpDBCfg -> temporary file IB) and every
-# one must equal the source. LoadConfigFromFiles / UpdateDBCfg are never repeated here.
+# budget). Publication to the repository takes objects from the MAIN configuration, so the
+# database configuration is neither required nor checked: --confirm-applied closes the run only
+# after a read-only point dump (DumpConfigToFiles -listFile <task objects>) of the main
+# configuration in which every task file equals the verified source snapshot. No
+# LoadConfigFromFiles / UpdateDBCfg, no backup, no DumpDBCfg / CF / DT, no temporary infobase.
+CONFIRM_METHOD = "main-configuration-verified-after-interrupted-apply"
+# Separate compatibility marker of the point-dump check: an installed db-verify-applied.ps1 from an
+# earlier Harness also speaks HARNESS_STAGE_PROTOCOL: 1 but runs DumpDBCfg / a temporary
+# infobase; without this marker --confirm-applied does not start PowerShell at all.
+VERIFY_PROTOCOL_TOKEN = "HARNESS_VERIFY_PROTOCOL: main-config-point-dump/1"
 VERIFY_SKILL = "db-verify-applied"
 SCOPE_SERVICE_FILES = ("ConfigDumpInfo.xml", "VERSION")
 
@@ -450,9 +456,8 @@ def compare_verified_files(source_hashes: dict, config_src: str, evidence: Path,
             rows.append({"file": rel, "skipped": "service file, not part of a partial load"})
             continue
         row = {"file": rel, "source": source_hashes.get(prefix + rel),
-               "main": normalized_text_hash(evidence / "main" / rel),
-               "db": normalized_text_hash(evidence / "db" / rel)}
-        row["equal"] = bool(row["source"]) and row["source"] == row["main"] == row["db"]
+               "main": normalized_text_hash(evidence / "main" / rel)}
+        row["equal"] = bool(row["source"]) and row["source"] == row["main"]
         rows.append(row)
     return rows
 
@@ -521,13 +526,42 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
             return block(f"файл плана отсутствует: {p}")
     files_rel = (normalize_files_for_powershell(config_src, plan_files) if normalize_files_for_powershell
                  else normalize_files(config_src, plan_files))
+    # 2a. the installed verification skill must be the point-dump one
+    skills_dir = find_skills_dir(root)
+    if not skills_dir.is_dir():
+        skills_dir = find_skills_dir(ROOT)
+    verify_script = skills_dir / VERIFY_SKILL / "scripts" / f"{VERIFY_SKILL}.ps1"
+    try:
+        compatible = VERIFY_PROTOCOL_TOKEN in verify_script.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        compatible = False
+    if not compatible:
+        return block(f"навык {verify_script} не поддерживает точечную сверку ({VERIFY_PROTOCOL_TOKEN}) — "
+                     "обновите Harness; PowerShell не запускался")
     # 3. spec, review and the rest of the guard
-    if run_guard(task, db_id, config_src, files_rel, str(root), baseline=str(args.baseline)) != 0:
+    if run_guard(task, db_id, config_src, files_rel, str(root), baseline=str(args.baseline), op="verify-loaded") != 0:
         return block("guard не пройден (spec/review/scope/окружение)")
+    # 4..8 hold the database against repository operations: a parallel unlock/commit cannot pass
+    # between the capture check and the evidence/resolution written below
+    from safe_repository import database_hold
+    hold = database_hold(root, db_id, task, f"confirm-applied run {run.get('run_id')}")
+    try:
+        hold.__enter__()
+    except (ValueError, OSError) as exc:
+        return block(redact(str(exc)))
+    try:
+        return _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
+                             plan_files, files_rel, skills_dir, block, hold)
+    finally:
+        hold.__exit__(None, None, None)
+
+
+def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
+                  plan_files, files_rel, skills_dir, block, hold) -> int:
+    global STAGE_TIMEOUT_SECONDS
     # 4. profile, scope and capture
     try:
         from repository_support import profile as repository_profile, required_objects, confirmed_lock_basis, fingerprint
-        from safe_repository import db_lock_holder
         repo_db = repository_profile(root, db_id, "commit")
         # the snapshot that the platform check is compared with and that apply.json records
         snap_raw, snap_norm = read_snapshot(root, scope_paths(task, plan_files))
@@ -550,18 +584,12 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
             if not set(current["objects"]) <= set(legacy["objects"]):
                 return block("объекты задачи шире объектов lock-refresh прерванного прогона")
         lock_basis = confirmed_lock_basis(root, task, repo_db, current["objects"])
-        holder = db_lock_holder(root, db_id)
-        if holder:
-            return block("по базе выполняется операция с хранилищем: " + str(holder.get("receipt", "")))
     except (ValueError, OSError) as exc:
         return block(redact(str(exc)))
     if args.dry_run:
         print("=== safe_apply: --dry-run — проверки confirm-applied пройдены, платформа не запускалась ===")
         return 0
     # 5. actual state of the infobase (read-only platform steps)
-    skills_dir = find_skills_dir(root)
-    if not skills_dir.is_dir():
-        skills_dir = find_skills_dir(ROOT)
     from datetime import datetime, timezone
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     evidence = root / "pilot-control" / task / "apply-verify" / f"{run.get('run_id')}-{stamp}"
@@ -579,8 +607,29 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
                "timeout_seconds": STAGE_TIMEOUT_SECONDS, "state": "started"}
     run.setdefault("verifications", []).append(attempt)
     journal._save()
-    code = run_skill(VERIFY_SKILL, verify_args, skills_dir)
+    hold_rel = str(hold.receipt_file.relative_to(root)).replace("\\", "/")
+
+    def keep_hold(why: str) -> None:
+        # the Designer may still be alive: the database stays held until the operator check + --reconcile
+        hold.keep(f"point dump of run {run.get('run_id')}: {why}; a 1cv8 Designer may still be running")
+        attempt.update(state="unknown", hold=hold_rel, finished_at=attempt.get("finished_at") or _utc_now())
+        journal._save()
+
+    try:
+        code = run_skill(VERIFY_SKILL, verify_args, skills_dir)
+    except BaseException:                       # KeyboardInterrupt, SystemExit, ...: completion unknown
+        keep_hold("interrupted while the verification stage was running")
+        raise
     attempt.update(finished_at=_utc_now(), exit=code, signal=LAST_STAGE_SIGNAL)
+    # Completion of the Designer is known only from the skill's own markers: "platform-finished"
+    # (Start-Process -Wait returned) or a refusal before launch ("ack" / "incompatible").
+    if LAST_STAGE_SIGNAL not in ("platform-finished", "ack", "incompatible"):
+        why = (f"timed out after {STAGE_TIMEOUT_SECONDS} s" if code == STAGE_TIMEOUT_EXIT
+               else f"PowerShell ended (exit {code}, signal {LAST_STAGE_SIGNAL}) without confirming that the Designer finished")
+        keep_hold(why)
+        return block(f"точечная выгрузка: {why}; 1cv8 мог остаться. База остаётся занятой: убедитесь, что "
+                     "Designer по этой базе не работает, затем "
+                     f"python scripts/safe_repository.py --reconcile {hold.receipt_file} --reason \"<что проверено>\"")
     rows = compare_verified_files(snap_norm, config_src, evidence, files_rel)
     report = {}
     try:
@@ -588,7 +637,7 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
     except (OSError, ValueError):
         pass
     checked = [r for r in rows if "skipped" not in r]
-    complete = (code == 0 and LAST_STAGE_SIGNAL in ("platform-started", None) and report.get("completed") is True
+    complete = (code == 0 and LAST_STAGE_SIGNAL == "platform-finished" and report.get("completed") is True
                 and checked and all(r["equal"] for r in checked))
     attempt["files"] = rows
     attempt["state"] = "verified" if complete else "not_verified"
@@ -596,15 +645,12 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
     if not complete:
         for r in checked:
             if not r["equal"]:
-                where = [k for k in ("main", "db") if r[k] != r["source"]]
-                print(f"  {r['file']}: не совпадает с исходником в {', '.join(where) or 'исходнике'}"
-                      f"{' (нет в выгрузке)' if any(r[k] is None for k in where) else ''}", file=sys.stderr)
-        if code == STAGE_TIMEOUT_EXIT:
-            return block("проверка не завершилась за отведённое время (процесс 1cv8 мог остаться; ИБ не менялась)")
+                print(f"  {r['file']}: не совпадает с исходником в основной конфигурации"
+                      f"{' (нет в выгрузке)' if r['main'] is None else ''}", file=sys.stderr)
         if LAST_STAGE_SIGNAL == "ack":
             return block(f"проверка отказала до запуска платформы (exit {code})")
-        return block("фактическое состояние не подтверждено: правка должна совпасть с исходником и в основной "
-                     "конфигурации, и в конфигурации БД")
+        return block("фактическое состояние не подтверждено: каждый файл задачи в основной конфигурации "
+                     "должен совпасть со сверенным исходником")
     # 6. the snapshot that passed the check must still be the current state
     try:
         again_raw, _ = read_snapshot(root, scope_paths(task, plan_files))
@@ -618,11 +664,12 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
         return block("во время сверки изменились " + (", ".join(moved) if moved else "профиль базы/хранилища")
                      + ": сверенный снимок больше не текущий")
     # 7. evidence first (bound to the verified snapshot), then the journal resolution
-    confirmation = {"method": "platform-verified-after-interrupted-apply", "run_id": run.get("run_id"),
+    confirmation = {"method": CONFIRM_METHOD, "run_id": run.get("run_id"),
                     "verified_at": attempt["finished_at"], "evidence": attempt["evidence"],
                     "scope_basis": basis, "lock_basis": str(Path(lock_basis).relative_to(root)).replace("\\", "/"),
-                    "checks": ["main configuration == sources", "database configuration == sources",
-                               "no process refers to the infobase", "guard", "profile", "scope", "capture"]}
+                    "checks": ["main configuration (point dump of task objects) == verified sources",
+                               "no process refers to the infobase", "guard", "profile", "scope", "capture"],
+                    "database_configuration": "not verified; not required for publication"}
     try:
         from repository_support import record_apply
         record_apply(root, task, db_id, plan_files, config_src, confirmation=confirmation,
@@ -631,10 +678,11 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
     except (OSError, ValueError) as exc:
         return block(f"запись evidence не удалась: {redact(str(exc))}")
     run["resolution"] = {"at": _utc_now(), "method": confirmation["method"], "evidence": attempt["evidence"],
-                         "reason": "основная конфигурация и конфигурация БД содержат версию файлов задачи из исходников",
+                         "reason": "основная конфигурация содержит сверенную версию файлов задачи; "
+                                   "конфигурация БД не проверялась (для помещения не требуется)",
                          "resolved_from_task": task}
     journal._save()
-    print(f"\n=== safe_apply: правка подтверждена по фактическому состоянию ИБ ({len(checked)} файл(ов)); "
+    print(f"\n=== safe_apply: правка подтверждена по основной конфигурации ИБ ({len(checked)} файл(ов)); "
           "LoadConfigFromFiles/UpdateDBCfg не повторялись. Дальше: свежий diff, затем помещение ===")
     return 0
 
@@ -688,7 +736,7 @@ def run_skill(skill_name: str, ps_args: list[str], skills_dir: Path) -> int:
         if STAGE_MARKER:
             marker = Path(STAGE_MARKER)
             content = marker.read_text(encoding="utf-8-sig", errors="replace").strip() if marker.exists() else ""
-            LAST_STAGE_SIGNAL = content if content in ("ack", "platform-started") else "missing"
+            LAST_STAGE_SIGNAL = content if content in ("ack", "platform-started", "platform-finished") else "missing"
         if LAST_STAGE_SIGNAL == "missing":
             print(f"\n=== safe_apply: этап '{skill_name}' не прислал сигнал протокола (exit {r.returncode}) — "
                   "результат НЕ подтверждён, платформа могла запускаться ===")

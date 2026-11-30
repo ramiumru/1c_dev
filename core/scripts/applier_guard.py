@@ -71,6 +71,9 @@ ALLOWED_ENVS = {"local", "test", "staging"}
 ALLOWED_OPS = {"load-xml", "update"}
 BLOCKED_OPS = {"load-dt", "create", "load-cf", "web-publish", "web-unpublish"}
 ALL_DANGEROUS_OPS = ALLOWED_OPS | BLOCKED_OPS
+# Read-only confirmation of an already loaded change (safe_apply --confirm-applied): the same
+# SDD/scope/environment gate, but nothing is changed in the infobase, so no backup gate.
+READ_ONLY_OPS = {"verify-loaded"}
 VALID_RISKS = {"low", "medium", "high"}
 BASELINE_STATES = {"unknown", "confirmed", "stale"}
 BACKUP_MAX_AGE_HOURS = 24
@@ -614,7 +617,7 @@ class Guard:
             self.warn("инструменты: 1cv8/ibcmd не найдены в PATH — best-effort")
 
     def run(self, task: str, db: str, op: str, mode: str) -> int:
-        if op not in ALL_DANGEROUS_OPS and op:
+        if op not in ALL_DANGEROUS_OPS | READ_ONLY_OPS and op:
             self.warn(f"op '{op}' не в списке опасных")
         cfg = self.load_config()
         self.check_environment(cfg, db)
@@ -624,7 +627,8 @@ class Guard:
         self.check_baseline()
         plan_files = self.check_plan_files(task, getattr(self, '_db_record', {}))
         self.check_cli_files_match(plan_files, op)
-        self.check_backup(task, self._db_id, getattr(self, '_db_record', {}))
+        if op not in READ_ONLY_OPS:
+            self.check_backup(task, self._db_id, getattr(self, '_db_record', {}))
         self.check_tools(op)
 
         for n in self.notes:
@@ -651,7 +655,7 @@ def main() -> int:
     )
     parser.add_argument("--task", default="", help="TASK-ID (строгий формат TASK-<alnum>)")
     parser.add_argument("--db", required=True, help="id базы из .v8-project.json")
-    parser.add_argument("--op", required=True, choices=sorted(ALL_DANGEROUS_OPS), help="класс операции")
+    parser.add_argument("--op", required=True, choices=sorted(ALL_DANGEROUS_OPS | READ_ONLY_OPS), help="класс операции")
     parser.add_argument("--mode", default="Partial", choices=["Full", "Partial"], help="режим загрузки")
     parser.add_argument("--files", default="", help="CLI --files (относительные пути через запятую)")
     parser.add_argument("--baseline", default="unknown", choices=sorted(BASELINE_STATES),

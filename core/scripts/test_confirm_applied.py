@@ -64,6 +64,15 @@ elif stage == 'update':
     if mode in ('hang', 'hang_applied'):
         time.sleep(hang)
 elif stage == 'dump':
+    if mode == 'hang':
+        time.sleep(hang)
+    if mode == 'orphan':
+        import signal
+        os.kill(os.getppid(), signal.SIGKILL)     # the PowerShell runner crashes ...
+        for fd in (0, 1, 2):
+            os.close(fd)                          # ... the Designer detaches and keeps running
+        time.sleep(hang)
+        sys.exit(0)
     out = pathlib.Path(val('/DumpConfigToFiles'))
     if main.exists():
         shutil.copytree(main, out, dirs_exist_ok=True)
@@ -134,9 +143,7 @@ class ConfirmAppliedTests(unittest.TestCase):
             dst.parent.mkdir(parents=True)
             shutil.copyfile(_skill_source(skill), dst)
         self._write(PLAN, '// fixture module v2\r\nПроцедура Демо() КонецПроцедуры\r\n')
-        self._write(f'specs/{TASK}/03_solution_spec.md', '# spec\n')
-        self._write(f'specs/{TASK}/06_change_report.md', '## Изменённые файлы\n- ' + PLAN + '\n')
-        self._write(f'pilot-control/{TASK}/review.md', 'verdict: approved\n')
+        self._write_sdd(TASK)
         self.capture = self.root / 'v8-calls.txt'
         self.env = patch.dict(os.environ, {'PWSH': shutil.which('pwsh'), 'TEMP': str(self.root / 'tmp'),
                                            'FAKE_V8_CAPTURE': str(self.capture), 'DEMO_DB_PASSWORD': DB_SECRET,
@@ -150,6 +157,20 @@ class ConfirmAppliedTests(unittest.TestCase):
             'lock_kind': 'acquire', 'started_at': '2026-11-01T00:00:00+00:00'})
 
     # --- fixture helpers ------------------------------------------------------------------
+    def _write_sdd(self, task, files=(PLAN,)):
+        """Approved spec, change report and independent review that the real applier_guard accepts."""
+        from scope_hash import compute_scope_hash
+        body = ('# Spec\n\n## Границы изменения\nТолько модуль Demo.\n\n## Затрагиваемые файлы\n'
+                + ''.join(f'- {f}\n' for f in files))
+        h = compute_scope_hash(body)
+        self._write(f'specs/{task}/03_solution_spec.md',
+                    '```yaml\nstatus: approved\nrisk: low\napproved_by: user\napproved_at: 2026-11-20T10:00:00+03:00\n'
+                    f'spec_version: 1\nscope_hash: {h}\n```\n' + body)
+        self._write(f'specs/{task}/06_change_report.md', f'```yaml\nspec_version: 1\nscope_hash: {h}\n```\n'
+                    '## Изменённые файлы\n' + ''.join(f'- {f}\n' for f in files))
+        self._write(f'pilot-control/{task}/review.md', '```yaml\nverdict: approved\nreviewed_by: 1c-reviewer\n'
+                    f'reviewed_at: 2026-11-20T11:00:00+03:00\nspec_version: 1\nscope_hash: {h}\n```\n')
+
     def _write(self, rel, text):
         path = self.root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -201,11 +222,14 @@ class ConfirmAppliedTests(unittest.TestCase):
         return journal
 
     def run_safe_apply(self, extra=(), guard=0, **modes):
+        """guard=None runs the real applier_guard against the SDD fixture."""
         argv = ['safe_apply.py', '--task', TASK, '--db', 'demo-test', '--project-root', str(self.root), *extra]
         out, err = io.StringIO(), io.StringIO()
         env = {f'FAKE_V8_{k.upper()}': v for k, v in modes.items()}
+        from contextlib import nullcontext
+        guard_patch = nullcontext() if guard is None else patch.object(safe_apply, 'run_guard', return_value=guard)
         with patch.dict(os.environ, env), patch.object(sys, 'argv', argv), \
-             patch.object(safe_apply, 'run_guard', return_value=guard), redirect_stdout(out), redirect_stderr(err):
+             guard_patch, redirect_stdout(out), redirect_stderr(err):
             code = safe_apply.main()
         return code, out.getvalue() + err.getvalue()
 
@@ -246,15 +270,14 @@ class ConfirmAppliedTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         new = self.calls()[before:]
         self.assertFalse(any('/LoadConfigFromFiles' in c or '/UpdateDBCfg' in c for c in new), new)
-        self.assertEqual(sum('/DumpConfigToFiles' in c for c in new), 2)
-        self.assertEqual(sum('/DumpDBCfg' in c for c in new), 1)
-        self.assertEqual(sum('CREATEINFOBASE' in c for c in new), 1)
+        self.assertEqual(sum('/DumpConfigToFiles' in c for c in new), 1)     # one point dump of the main configuration
+        self.assertEqual(len(new), 1, new)
         run = self.journal_run()
-        self.assertEqual(run['resolution']['method'], 'platform-verified-after-interrupted-apply')
+        self.assertEqual(run['resolution']['method'], safe_apply.CONFIRM_METHOD)
         self.assertEqual(run['verifications'][-1]['state'], 'verified')
         apply = json.loads((self.root / 'pilot-control' / TASK / 'repository' / 'apply.json').read_text(encoding='utf-8'))
         self.assertEqual(apply['confirmation']['run_id'], run['run_id'])
-        self.assertEqual(apply['method'], 'platform-verified-after-interrupted-apply')
+        self.assertEqual(apply['method'], safe_apply.CONFIRM_METHOD)
         self.assertIn('confirmed after interrupted run', self.publication())
         with self.assertRaisesRegex(ValueError, 'fresh diff'):  # diff → помещение: a fresh diff is still required
             repository_support.find_diff_receipt(self.root, TASK, self._repo_db(), OBJECTS)
@@ -272,12 +295,48 @@ class ConfirmAppliedTests(unittest.TestCase):
         for secret in (DB_SECRET, REPO_SECRET, REPO_SECRET.replace('"', '""'), REPO_USER):
             self.assertFalse(any(secret in t for t in texts), secret)
 
-    def test_database_configuration_without_the_change_blocks(self):
-        self._infobase_state(main=True, db=False)      # loaded, UpdateDBCfg never applied it
+    def test_main_configuration_without_the_change_blocks(self):
+        self._infobase_state(main=False, db=True)
         self._interrupted_run()
         code, output = self.confirm()
-        self.assertBlocked(code, output, 'не совпадает с исходником в db')
+        self.assertBlocked(code, output, 'не совпадает с исходником в основной конфигурации')
         self.assertEqual(self.journal_run()['verifications'][-1]['state'], 'not_verified')
+
+    # --- owner requirements 2026-11-29: main configuration only ------------------------------
+    FORBIDDEN = ('/LoadConfigFromFiles', '/UpdateDBCfg', '/DumpDBCfg', '/DumpCfg', '/DumpIB',
+                 'CREATEINFOBASE', '/UseTemplate')
+
+    def assertMainConfigurationOnly(self, calls):
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn('/DumpConfigToFiles', calls[0])
+        self.assertIn('-listFile', calls[0])               # point dump, never the whole configuration
+        self.assertFalse([c for c in calls for f in self.FORBIDDEN if f in c], calls)
+
+    def test_publication_without_database_update_backup_or_temporary_infobase(self):
+        # pilot: change loaded into the main configuration, db-update left "started", the database
+        # configuration does NOT have the change, no backup, no backup policy in the profile
+        self._infobase_state(main=True, db=False)
+        self._interrupted_run()
+        self.assertNotIn('backup_mode', self.db)
+        self.assertFalse((self.root / 'pilot-control' / TASK / 'backup.md').exists())
+        code, output = self.run_safe_apply(('--confirm-applied',), guard=None)   # real applier_guard
+        self.assertEqual(code, 0, output)
+        self.assertIn('verify-loaded', output)
+        self.assertMainConfigurationOnly(self.calls())
+        self.assertFalse(list(self.root.rglob('*.cf')) + list(self.root.rglob('*.dt')))
+        self.assertFalse(list(self.root.rglob('1Cv8.1CD')))
+        apply = json.loads(self.apply_json().read_text(encoding='utf-8'))
+        self.assertEqual(apply['confirmation']['database_configuration'], 'not verified; not required for publication')
+        self.assertIn('confirmed after interrupted run', self.publication())
+        evidence = self.root / apply['confirmation']['evidence']
+        self.assertFalse((evidence / 'db').exists())
+        self.assertTrue((evidence / 'main' / PLAN[len(SRC) + 1:]).is_file())
+
+    def test_backup_gate_still_applies_to_a_load(self):
+        # the read-only route does not switch the backup gate off for real loads
+        code, output = self.run_safe_apply(('--dry-run',), guard=None)
+        self.assertEqual(code, 1, output)
+        self.assertIn('backup.md отсутствует', output)
 
     def test_main_configuration_missing_the_module_blocks(self):
         self._infobase_state()
@@ -326,7 +385,7 @@ class ConfirmAppliedTests(unittest.TestCase):
         self._interrupted_run()
         extra = SRC + '/CommonModules/Other/Ext/Module.bsl'
         self._write(extra, '// other\n')
-        self._write(f'specs/{TASK}/06_change_report.md', f'## Изменённые файлы\n- {PLAN}\n- {extra}\n')
+        self._write_sdd(TASK, files=(PLAN, extra))
         code, output = self.confirm()
         self.assertBlocked(code, output, 'состав файлов/объектов задачи отличается')
 
@@ -352,10 +411,7 @@ class ConfirmAppliedTests(unittest.TestCase):
 
     def test_run_of_another_task_blocks(self):
         self._infobase_state()
-        for rel, text in ((f'specs/TASK-OTHER/06_change_report.md', '## Изменённые файлы\n- ' + PLAN + '\n'),
-                          (f'specs/TASK-OTHER/03_solution_spec.md', '# spec\n'),
-                          (f'pilot-control/TASK-OTHER/review.md', 'verdict: approved\n')):
-            self._write(rel, text)
+        self._write_sdd('TASK-OTHER')
         self._interrupted_run(task='TASK-OTHER')
         code, output = self.confirm()
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
@@ -490,6 +546,377 @@ function Get-CimInstance {
         with self._fake_cim(rows):
             code, output = self.confirm()
         self.assertEqual(code, 0, output)
+
+    # --- review of cfff275: P1 compatibility marker of the point-dump check -----------------------
+    def test_verify_skill_of_c204304_in_the_project_is_not_started(self):
+        self._infobase_state()
+        self._interrupted_run()
+        installed = self.root / '.kilo/skills' / safe_apply.VERIFY_SKILL / 'scripts' / f'{safe_apply.VERIFY_SKILL}.ps1'
+        shutil.copyfile(SCRIPTS / 'test_fixtures' / 'db-verify-applied.c204304.ps1', installed)
+        text = installed.read_text(encoding='utf-8-sig')
+        self.assertIn(safe_apply.STAGE_PROTOCOL_TOKEN, text)      # speaks the stage protocol ...
+        self.assertIn('/DumpDBCfg', text)                         # ... but is the full-DB check
+        with patch.object(safe_apply, 'run_skill') as run_skill:
+            code, output = self.confirm()
+        run_skill.assert_not_called()                             # PowerShell never started
+        self.assertBlocked(code, output, 'не поддерживает точечную сверку')
+        self.assertEqual(self.calls(), [])
+        self.assertNotIn('verifications', self.journal_run())
+        self.assertIsNone(__import__('safe_repository').db_lock_holder(self.root, 'demo-test'))
+
+    def test_shipped_verify_skill_is_the_point_dump_one(self):
+        text = _skill_source(safe_apply.VERIFY_SKILL).read_text(encoding='utf-8-sig')
+        self.assertIn(safe_apply.VERIFY_PROTOCOL_TOKEN, text)
+        self.assertIn(safe_apply.STAGE_PROTOCOL_TOKEN, text)
+        steps = [l for l in text.splitlines() if "Invoke-Step '" in l]
+        self.assertEqual(len(steps), 1, steps)
+        self.assertIn("'/DumpConfigToFiles'", steps[0])
+        self.assertIn("$tail = @('-listFile'", text)
+        for forbidden in ('/DumpDBCfg', 'CREATEINFOBASE', '/UseTemplate', '/LoadConfigFromFiles', '/UpdateDBCfg', '/DumpCfg', '/DumpIB'):
+            self.assertNotIn(forbidden, text)
+        # and at run time: exactly one platform call, a -listFile point dump
+        self._infobase_state()
+        self._interrupted_run()
+        code, output = self.confirm()
+        self.assertEqual(code, 0, output)
+        self.assertMainConfigurationOnly(self.calls())
+
+    # --- review of cfff275: P2 confirm-applied vs repository operations on the same database -----
+    def _unlock_via_entry_point(self):
+        import safe_repository
+        argv = ['safe_repository.py', '--project-root', str(self.root), '--db', 'demo-test', '--operation', 'unlock',
+                '--objects', ','.join(OBJECTS), '--task', TASK, '--intent', 'release']
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', argv), redirect_stdout(out), redirect_stderr(err):
+            code = safe_repository.main()
+        return code, out.getvalue() + err.getvalue()
+
+    def _holds(self):
+        return sorted((self.root / 'pilot-control' / TASK / 'repository-holds').glob('*/receipt.json'))
+
+    def _repository_receipts(self):
+        return sorted((self.root / 'pilot-control' / TASK / 'repository').glob('*/receipt.json'))
+
+    def test_parallel_unlock_cannot_pass_before_evidence_and_resolution(self):
+        import safe_repository
+        self._infobase_state()
+        self._interrupted_run()
+        receipts = self._repository_receipts()
+        seen = {}
+        original = repository_support.record_apply
+
+        def unlock_then_record(*a, **k):
+            # capture already checked, apply.json and resolution not written yet
+            seen['unlock'] = self._unlock_via_entry_point()
+            seen['holder'] = safe_repository.db_lock_holder(self.root, 'demo-test')
+            return original(*a, **k)
+        with patch.object(repository_support, 'record_apply', side_effect=unlock_then_record):
+            code, output = self.confirm()
+        self.assertEqual(code, 0, output)
+        unlock_code, unlock_output = seen['unlock']
+        self.assertEqual(unlock_code, 2, unlock_output)
+        self.assertIn('database is busy', unlock_output)
+        self.assertEqual(seen['holder']['operation'], 'confirm-applied')
+        self.assertEqual(self._repository_receipts(), receipts)          # unlock never started
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))   # released after success
+        self.assertEqual(json.loads(self._holds()[-1].read_text(encoding='utf-8'))['state'], 'released')
+        self.assertEqual(self.journal_run()['resolution']['method'], safe_apply.CONFIRM_METHOD)
+
+    def test_hold_is_released_on_every_refusal(self):
+        import safe_repository
+        for name, setup, text in (
+                ('mismatch', lambda: self._infobase_state(main=False, db=True), 'основной конфигурации'),
+                ('released capture', lambda: (self._infobase_state(), self._receipt(
+                    '20261102T000000000000Z-0002', {'operation': 'unlock', 'state': 'succeeded',
+                                                    'objects': OBJECTS, 'result': {'unlocked': OBJECTS}})),
+                 'not held by this task')):
+            with self.subTest(name):
+                self.tearDown_state()
+                setup()
+                self._interrupted_run()
+                code, output = self.confirm()
+                self.assertBlocked(code, output, text)
+                self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+                self.assertEqual(json.loads(self._holds()[-1].read_text(encoding='utf-8'))['state'], 'released')
+
+    def tearDown_state(self):
+        for path in (self.ib / '.fake-main', self.ib / '.fake-db', self.root / 'pilot-control' / TASK / 'apply-verify'):
+            shutil.rmtree(path, ignore_errors=True)
+        for path in self.root.glob('pilot-control/*/apply-run*.json'):
+            path.unlink()
+        for path in self._repository_receipts():
+            if path.parent.name.startswith('20261102'):
+                shutil.rmtree(path.parent)
+
+    def test_running_repository_operation_blocks_confirm_and_keeps_its_lock(self):
+        import safe_repository
+        self._infobase_state()
+        self._interrupted_run()
+        other = safe_repository.database_hold(self.root, 'demo-test', TASK, 'fixture: a running repository operation')
+        other.__enter__()
+        self.addCleanup(other.__exit__, None, None, None)
+        code, output = self.confirm()
+        self.assertBlocked(code, output, 'database is busy')
+        self.assertEqual(safe_repository.db_lock_holder(self.root, 'demo-test')['token'], other.token)
+
+    def test_exited_unreaped_1cv8_is_not_a_live_process(self):
+        # Linux: a killed runner leaves its 1cv8 child as a zombie (no command line) until reaped
+        import subprocess
+        self._infobase_state()
+        self._interrupted_run()
+        fake = self.root / 'Program Files/1cv8/8.3.27.1111/bin/1cv8'
+        parent = subprocess.Popen([sys.executable, '-c',
+                                   'import subprocess, sys, time; subprocess.Popen([sys.argv[1]], stderr=subprocess.DEVNULL); time.sleep(30)',
+                                   str(fake)])
+        self.addCleanup(parent.wait)
+        self.addCleanup(parent.kill)
+        end = time.monotonic() + 10
+        while time.monotonic() < end and not any(
+                (p / 'stat').read_text().split(') ')[-1].startswith('Z') and (p / 'comm').read_text().strip() == '1cv8'
+                for p in Path('/proc').glob('[0-9]*') if (p / 'stat').exists()):
+            time.sleep(0.1)
+        code, output = self.confirm()
+        self.assertEqual(code, 0, output)
+
+    # --- review of 1fcb52a: crash safety of the hold, timeout, --wait -----------------------------
+    def _repo_main(self, *argv):
+        import safe_repository
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', ['safe_repository.py', '--project-root', str(self.root), *argv]), \
+             redirect_stdout(out), redirect_stderr(err):
+            code = safe_repository.main()
+        return code, out.getvalue() + err.getvalue()
+
+    def _child_hold(self, body):
+        """Run database_hold in a separate process that stops abruptly (os._exit)."""
+        import subprocess
+        code = ('import os, sys; sys.path.insert(0, sys.argv[1]); import safe_repository\n'
+                f'h = safe_repository.database_hold(sys.argv[2], "demo-test", "{TASK}", "fixture")\n' + body)
+        r = subprocess.run([sys.executable, '-c', code, str(SCRIPTS), str(self.root)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_failed_hold_record_write_leaves_the_database_free(self):
+        import safe_repository
+        self._infobase_state()
+        self._interrupted_run()
+        with patch.object(safe_repository, '_write_json', side_effect=OSError('disk full (fixture)')):
+            code, output = self.confirm()
+        self.assertBlocked(code, output, 'disk full')
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        code, output = self.confirm()                       # nothing left behind: the next attempt works
+        self.assertEqual(code, 0, output)
+
+    def _assert_free_after_stop(self):
+        import safe_repository
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        record = self._holds()[-1]
+        self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['state'], 'holding')
+        code, output = self._repo_main('--wait', str(record), '--max-wait', '0')
+        self.assertEqual(code, safe_repository.WAIT_FAILED, output)
+        self.assertIn('not_held', output)
+        code, output = self._unlock_via_entry_point()      # free: not refused as busy
+        self.assertNotIn('database is busy', output)
+
+    def test_stop_inside_the_owner_lock_write_leaves_the_database_free(self):
+        self._child_hold('import builtins\n'
+                         'class Half:\n'
+                         '    def __init__(self, fh): self.fh = fh\n'
+                         '    def __enter__(self): return self\n'
+                         '    def __exit__(self, *a): return False\n'
+                         '    def write(self, text): self.fh.write(text[: len(text) // 2]); self.fh.flush(); os._exit(0)\n'
+                         'def stop_open(path, *a, **k):\n'
+                         '    fh = builtins.open(path, *a, **k)\n'
+                         '    return Half(fh) if ".lock." in str(path) and str(path).endswith(".tmp") else fh\n'
+                         'safe_repository.open = stop_open\n'
+                         'h.__enter__()\n')
+        self.assertTrue(list((self.root / 'logs' / 'repository-locks').glob('*.lock.*.tmp')))  # half-written temp only
+        self._assert_free_after_stop()
+
+    def test_stop_before_owner_lock_publication_leaves_the_database_free(self):
+        self._child_hold('real_replace = os.replace\n'
+                         'def stop(src, dst):\n'
+                         '    if str(dst).endswith(".lock"): os._exit(0)\n'
+                         '    return real_replace(src, dst)\n'
+                         'safe_repository.os.replace = stop\n'
+                         'h.__enter__()\n')
+        self._assert_free_after_stop()
+
+    def test_stop_right_after_owner_lock_publication_is_reconcilable(self):
+        import safe_repository
+        self._child_hold('real_replace = os.replace\n'
+                         'def stop(src, dst):\n'
+                         '    real_replace(src, dst)\n'
+                         '    if str(dst).endswith(".lock"): os._exit(0)\n'
+                         'safe_repository.os.replace = stop\n'
+                         'h.__enter__()\n')
+        holder = safe_repository.db_lock_holder(self.root, 'demo-test')
+        record = self._holds()[-1]
+        self.assertEqual((holder['receipt'], holder['token']),
+                         (str(record), json.loads(record.read_text(encoding='utf-8'))['lock_token']))
+        code, output = self._repo_main('--reconcile', str(record), '--reason', 'checked: holder process gone, no 1cv8')
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+
+    # --- release: --wait checks real ownership; repeated --reconcile --------------------------
+    def test_stop_between_released_and_lock_removal_is_not_a_finished_release(self):
+        import safe_repository
+        self._child_hold('h.__enter__()\n'
+                         'safe_repository._release_owner = lambda *a: os._exit(0)\n'
+                         'h.__exit__(None, None, None)\n')
+        record = self._holds()[-1]
+        self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['state'], 'released')
+        self.assertIsNotNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        code, output = self._repo_main('--wait', str(record), '--max-wait', '0')
+        self.assertEqual(code, safe_repository.WAIT_STALE, output)
+        self.assertNotIn('"state": "released"', output)
+        code, output = self._unlock_via_entry_point()
+        self.assertIn('database is busy', output)
+        code, output = self._repo_main('--reconcile', str(record), '--reason', 'checked: holder process gone, no 1cv8')
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+
+    def test_stop_between_reconciled_and_lock_removal_is_reconciled_again(self):
+        import subprocess
+        import safe_repository
+        self._child_hold('h.__enter__()\nos._exit(0)\n')            # holder dies holding
+        record = self._holds()[-1]
+        r = subprocess.run([sys.executable, '-c',
+                            'import os, sys; sys.path.insert(0, sys.argv[1]); import safe_repository\n'
+                            'safe_repository._release_owner = lambda *a: os._exit(0)\n'
+                            'safe_repository.reconcile(sys.argv[2], sys.argv[3], "checked: no 1cv8 alive (1)")\n',
+                            str(SCRIPTS), str(self.root), str(record)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['state'], 'reconciled')
+        self.assertIsNotNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        code, output = self._repo_main('--wait', str(record), '--max-wait', '0')
+        self.assertEqual(code, safe_repository.WAIT_STALE, output)
+        code, output = self._repo_main('--reconcile', str(record), '--reason', 'checked again: no 1cv8 alive (2)')
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        self.assertEqual(len(json.loads(record.read_text(encoding='utf-8'))['reconciliations']), 2)
+        # a new owner is never touched by a reconcile of the old receipt
+        new = safe_repository.database_hold(self.root, 'demo-test', TASK, 'fixture: new owner')
+        new.__enter__()
+        self.addCleanup(new.__exit__, None, None, None)
+        code, output = self._repo_main('--reconcile', str(record), '--reason', 'checked again: no 1cv8 alive (3)')
+        self.assertEqual(code, 2, output)
+        self.assertEqual(safe_repository.db_lock_holder(self.root, 'demo-test')['token'], new.token)
+
+    # --- Designer outcome unknown: keep the database held ------------------------------------
+    def _assert_held_after_unknown(self, code=None, output=''):
+        import safe_repository
+        holder = safe_repository.db_lock_holder(self.root, 'demo-test')
+        self.assertIsNotNone(holder, output)
+        record = self._holds()[-1]
+        self.assertEqual(holder['receipt'], str(record))
+        self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['state'], 'outcome_unknown')
+        self.assertEqual(self.journal_run()['verifications'][-1]['state'], 'unknown')
+        self.assertNotIn('resolution', self.journal_run())
+        self.assertFalse(self.apply_json().exists())
+        c, out = self._unlock_via_entry_point()
+        self.assertIn('database is busy', out)
+        c, out = self.confirm()
+        self.assertBlocked(c, out, 'database is busy')
+        return record
+
+    def _reconcile_and_confirm(self, record):
+        import safe_repository
+        self._wait_gone()
+        code, out = self._repo_main('--reconcile', str(record), '--reason', 'checked: no 1cv8 for this base is alive')
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        code, out = self.confirm()
+        self.assertEqual(code, 0, out)
+
+    def test_keyboard_interrupt_during_the_point_dump_keeps_the_database_held(self):
+        self._infobase_state()
+        self._interrupted_run()
+
+        def interrupted(*a, **k):
+            Path(safe_apply.STAGE_MARKER).write_text('platform-started', encoding='utf-8')
+            raise KeyboardInterrupt
+        with patch.object(safe_apply, 'run_skill', side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            self.confirm()
+        record = self._assert_held_after_unknown()
+        self._reconcile_and_confirm(record)
+
+    def test_powershell_crash_with_a_surviving_designer_keeps_the_database_held(self):
+        self._infobase_state()
+        self._interrupted_run()
+        code, output = self.confirm(dump='orphan', hang_seconds='5')
+        self.assertBlocked(code, output, 'without confirming that the Designer finished')
+        self.assertTrue(_processes_referring(str(self.ib)))         # the Designer outlived its shell
+        record = self._assert_held_after_unknown()
+        self._reconcile_and_confirm(record)
+
+    def test_stop_after_lock_is_released_by_reconcile(self):
+        import safe_repository
+        self._child_hold('h.__enter__()\nos._exit(0)\n')     # holder dies while holding
+        holder = safe_repository.db_lock_holder(self.root, 'demo-test')
+        self.assertEqual(holder['operation'], 'confirm-applied')
+        record = self._holds()[-1]
+        self.assertEqual(holder['receipt'], str(record))
+        code, output = self._unlock_via_entry_point()
+        self.assertEqual(code, 2, output)
+        self.assertIn('database is busy', output)
+        code, output = self._repo_main('--wait', str(record), '--max-wait', '0')
+        self.assertEqual(code, safe_repository.WAIT_STALE, output)
+        code, output = self._repo_main('--reconcile', str(record), '--reason', 'checked: no confirm-applied and no 1cv8 alive')
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['state'], 'reconciled')
+
+    def test_point_dump_timeout_keeps_the_database_held_until_reconcile(self):
+        import safe_repository
+        self._infobase_state()
+        self._interrupted_run()
+        with patch.object(safe_apply, 'stage_timeout_seconds', return_value=3):
+            code, output = self.confirm(dump='hang', hang_seconds='6')
+        self.assertBlocked(code, output, '--reconcile')                     # no apply.json, no resolution
+        attempt = self.journal_run()['verifications'][-1]
+        self.assertEqual(attempt['state'], 'unknown')
+        record = self.root / attempt['hold']
+        holder = safe_repository.db_lock_holder(self.root, 'demo-test')
+        self.assertEqual(holder['receipt'], str(record))                    # lock and record kept
+        self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['state'], 'outcome_unknown')
+        code, out = self._unlock_via_entry_point()
+        self.assertEqual(code, 2, out)
+        self.assertIn('database is busy', out)
+        code, out = self._repo_main('--wait', str(record), '--max-wait', '0')
+        self.assertEqual(code, safe_repository.WAIT_STALE, out)
+        code, out = self.confirm()                                          # a retry is busy as well
+        self.assertBlocked(code, out, 'database is busy')
+        # operator: the Designer has finished -> audited reconcile releases the database
+        self._wait_gone()
+        code, out = self._repo_main('--reconcile', str(record), '--reason', 'checked: no 1cv8 for this base is alive')
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        code, out = self.confirm()                                          # the run can now be confirmed
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+
+    def test_refusal_before_launch_releases_the_hold(self):
+        import safe_repository, subprocess
+        self._infobase_state()
+        self._interrupted_run()
+        holder = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', '/F', str(self.ib)])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        code, output = self.confirm()
+        self.assertBlocked(code, output, 'refers to this infobase')
+        self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
+        self.assertEqual(json.loads(self._holds()[-1].read_text(encoding='utf-8'))['state'], 'released')
+
+    def test_wait_reports_a_released_hold_as_terminal(self):
+        import safe_repository
+        self._infobase_state()
+        self._interrupted_run()
+        code, output = self.confirm()
+        self.assertEqual(code, 0, output)
+        code, out = self._repo_main('--wait', str(self._holds()[-1]), '--max-wait', '0')
+        self.assertEqual(code, safe_repository.WAIT_DONE, out)
+        self.assertNotIn('still working', out)
+        self.assertIn('"state": "released"', out)
 
     def test_nothing_to_confirm(self):
         code, output = self.confirm()

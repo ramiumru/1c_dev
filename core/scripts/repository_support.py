@@ -530,7 +530,8 @@ def check_publication_evidence(root, task, db, objects, existing_change):
         raise ValueError('repository: source/spec/review changed after apply; publication blocked')
     if entry.get('confirmation'):
         c = entry['confirmation']
-        if not isinstance(c, dict) or c.get('method') != 'platform-verified-after-interrupted-apply' or not c.get('evidence'):
+        if not isinstance(c, dict) or not c.get('evidence') or c.get('method') not in (
+                'main-configuration-verified-after-interrupted-apply', 'platform-verified-after-interrupted-apply'):
             raise ValueError('repository: apply confirmation record is incomplete; publication blocked')
         return f"unchanged Harness apply/spec/review evidence; confirmed after interrupted run {c.get('run_id')} by platform check ({c['evidence']})"
     return 'unchanged Harness apply/spec/review evidence'
