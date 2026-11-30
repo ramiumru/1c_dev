@@ -106,7 +106,20 @@ class PermissionPathTests(unittest.TestCase):
             '*': 'deny', 'python scripts/safe_repository.py *': 'allow',
             'py -3 scripts/safe_repository.py *': 'allow',
             'python scripts/repository_setup.py *': 'allow',
-            'py -3 scripts/repository_setup.py *': 'allow'})
+            'py -3 scripts/repository_setup.py *': 'allow',
+            # operator-only steps stay denied after the allows (last match wins)
+            'python scripts/safe_repository.py *--reconcile*': 'deny',
+            'py -3 scripts/safe_repository.py *--reconcile*': 'deny',
+            'python scripts/safe_repository.py *--existing-change*': 'deny',
+            'py -3 scripts/safe_repository.py *--existing-change*': 'deny',
+            'python scripts/repository_setup.py *--binding-confirmed*': 'deny',
+            'py -3 scripts/repository_setup.py *--binding-confirmed*': 'deny',
+            'python scripts/repository_setup.py *--allow-write*': 'deny',
+            'py -3 scripts/repository_setup.py *--allow-write*': 'deny'})
+        keys = list(repository['permission']['bash'])
+        self.assertEqual(keys[0], '*')
+        self.assertGreater(keys.index('python scripts/safe_repository.py *--reconcile*'),
+                           keys.index('python scripts/safe_repository.py *'))
         self.assertEqual(action(repository, 'edit', relative(target / '.v8-project.json')), 'deny')
         for agent in ('1c-do', '1c-analyst', '1c-reviewer', '1c-git-reviewer', '1c-developer', '1c-applier', '1c-tools', '1c-repository'):
             for permission in ('read', 'edit'):

@@ -682,7 +682,9 @@ function Get-CimInstance {
     def _repo_main(self, *argv):
         import safe_repository
         out, err = io.StringIO(), io.StringIO()
+        operator = {'by': 'operator-terminal', 'action': 'fixture', 'at': '2026-11-30T00:00:00+00:00', 'os_user': 'fixture'}
         with patch.object(sys, 'argv', ['safe_repository.py', '--project-root', str(self.root), *argv]), \
+             patch.object(safe_repository.operator_confirm, 'require', return_value=operator), \
              redirect_stdout(out), redirect_stderr(err):
             code = safe_repository.main()
         return code, out.getvalue() + err.getvalue()

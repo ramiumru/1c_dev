@@ -62,6 +62,15 @@ permission:
     "py -3 scripts/repository_setup.py *": allow
     "python scripts/safe_repository.py *": allow
     "py -3 scripts/safe_repository.py *": allow
+    # operator-only steps (operator_confirm.py): never from an agent, also not via Task
+    "python scripts/safe_repository.py *--reconcile*": deny
+    "py -3 scripts/safe_repository.py *--reconcile*": deny
+    "python scripts/safe_repository.py *--existing-change*": deny
+    "py -3 scripts/safe_repository.py *--existing-change*": deny
+    "python scripts/repository_setup.py *--binding-confirmed*": deny
+    "py -3 scripts/repository_setup.py *--binding-confirmed*": deny
+    "python scripts/repository_setup.py *--allow-write*": deny
+    "py -3 scripts/repository_setup.py *--allow-write*": deny
   task: deny
   external_directory: deny
   skill:

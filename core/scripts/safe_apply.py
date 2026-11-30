@@ -43,6 +43,7 @@ except ImportError:
     _find_root_shared = None
 from platform_path import resolve_v8path
 from os_lock import FileLock, Busy
+import operator_confirm
 try:
     from plan_parser import parse_plan_from_file, normalize_files_for_powershell
 except ImportError:
@@ -237,6 +238,7 @@ LAST_STAGE_SIGNAL = None # after a real run_skill: "ack" | "platform-started" | 
 STAGE_PROTOCOL_TOKEN = "HARNESS_STAGE_PROTOCOL: 1"
 INCOMPATIBLE_EXIT = 6
 UNRESOLVED_EXIT = 3
+OPERATOR_EXIT = 7  # a step that needs the operator's own terminal was requested by an agent
 BUDGET_EXIT = 4
 MIN_STAGE_SECONDS = 60
 BUDGET_MARGIN_SECONDS = 20  # journal writes, output and process exit after the last stage
@@ -328,19 +330,21 @@ class ApplyJournal:
                                        f"не подтверждено ({state})"))
         return found
 
-    def resolve(self, reason: str, by_task: str = "") -> None:
+    def resolve(self, reason: str, by_task: str = "", operator: dict = None) -> None:
         if self.legacy:
             # shared by databases: serialise with other resolvers and re-read before writing
             with FileLock(self.path.with_name(self.path.name + ".lock"), 10):
                 self.data = json.loads(self.path.read_text(encoding="utf-8-sig"))
                 for run, _why in self.unresolved():
-                    run["resolution"] = {"at": _utc_now(), "reason": reason, "resolved_from_task": by_task}
+                    run["resolution"] = {"at": _utc_now(), "reason": reason, "resolved_from_task": by_task,
+                                         "confirmed_by": operator}
                 tmp = self.path.with_name(self.path.name + f".{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
                 os.replace(tmp, self.path)
             return
         for run, _why in self.unresolved():
-            run["resolution"] = {"at": _utc_now(), "reason": reason, "resolved_from_task": by_task}
+            run["resolution"] = {"at": _utc_now(), "reason": reason, "resolved_from_task": by_task,
+                                 "confirmed_by": operator}
         self._save()
 
     def begin_run(self, scope: dict = None) -> None:
@@ -775,6 +779,7 @@ def _main(held: list) -> int:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,  # permission masks match exact option names
         prog="safe_apply.py",
         description="Единая безопасная точка входа для apply (load-xml Partial → update).",
     )
@@ -885,8 +890,16 @@ def _main(held: list) -> int:
         if args.dry_run:
             print("=== safe_apply: --dry-run — решение по незавершённому apply НЕ записано ===")
         else:
+            try:
+                operator = operator_confirm.require(
+                    "закрыть незавершённый apply (--resolve-unknown-outcome)",
+                    [f"база: {db_id}", f"что проверено: {args.resolve_unknown_outcome.strip()}"]
+                    + [f"прогон {run.get('run_id')} задачи {run.get('task')}: {why}" for _j, run, why in pending])
+            except operator_confirm.NotConfirmed as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return OPERATOR_EXIT
             for journal_with_pending in {id(j): j for j, _r, _w in pending}.values():
-                journal_with_pending.resolve(args.resolve_unknown_outcome.strip(), by_task=task)
+                journal_with_pending.resolve(args.resolve_unknown_outcome.strip(), by_task=task, operator=operator)
             journal = ApplyJournal(project_root_path, task, db_id)  # re-read: resolutions were written
 
     # 2. Прочитать файлы из 06_change_report.md через общий парсер
@@ -909,6 +922,18 @@ def _main(held: list) -> int:
     else:
         files_rel = normalize_files(config_src, plan_files)
     print(f"=== safe_apply: configSrc={config_src}, files={len(files_rel)} ===")
+
+    # 4a. --baseline confirmed replaces the user's decision: operator terminal only
+    baseline_confirmation = None
+    if str(getattr(args, "baseline", "unknown")) == "confirmed" and not args.dry_run:
+        try:
+            baseline_confirmation = operator_confirm.require(
+                "подтвердить baseline (--baseline confirmed)",
+                [f"база: {db_id}", f"задача: {task}",
+                 "конфигурация ИБ совместима с repository (baseline sync выполнен или подтверждён)"])
+        except operator_confirm.NotConfirmed as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return OPERATOR_EXIT
 
     # 5. Guard (load-xml Partial)
     guard_exit = run_guard(task, db_id, config_src, files_rel, project_root,
@@ -948,6 +973,9 @@ def _main(held: list) -> int:
             return 2
         ps_args_load += repository_load_args(repo_db["repository"])
     journal.begin_run(scope)
+    if baseline_confirmation:
+        journal.run["baseline_confirmation"] = baseline_confirmation
+        journal._save()
     STAGE_TIMEOUT_SECONDS = stage_budget("db-load-xml")
     if not STAGE_TIMEOUT_SECONDS:
         journal.skip("db-load-xml", "shell budget exhausted before start")

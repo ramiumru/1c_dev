@@ -113,6 +113,9 @@ REQUIRED_FILES_SOURCE = [
     "core/scripts/test_v8path.py",
     "core/scripts/test_apply_batch.py",
     "core/scripts/test_confirm_applied.py",
+    "core/scripts/operator_confirm.py",
+    "core/scripts/test_operator_confirm.py",
+    "core/scripts/test_agent_permissions.py",
     "core/scripts/os_lock.py",
     "docs/experiments/repository-load-probe.ps1",
     "core/scripts/test_development_preflight.py",
@@ -181,6 +184,8 @@ REQUIRED_FILES_INSTALLED = [
     "scripts/test_v8path.py",
     "scripts/test_apply_batch.py",
     "scripts/test_confirm_applied.py",
+    "scripts/operator_confirm.py",
+    "scripts/test_operator_confirm.py",
     "scripts/os_lock.py",
     "scripts/test_development_preflight.py",
     "scripts/development_preflight.py",
@@ -469,9 +474,13 @@ def check_kilo_permission_order(rep: Report) -> None:
             ("bash", "python scripts/safe_backup.py --task TASK-1 --db test", "allow"),
             ("bash", "python scripts/applier_guard.py --help", "allow"),
             ("bash", "python scripts/bsl-check.py file.bsl", "allow"),
-            ("bash", "python scripts/evil_script.py", "ask"),
-            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-list/scripts/db-list.ps1", "allow"),
-            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-load-xml/scripts/db-load-xml.ps1", "ask"),
+            ("bash", "python scripts/evil_script.py", "deny"),
+            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-dump-xml/scripts/db-dump-xml.ps1 -ConfigDir x", "allow"),
+            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-load-xml/scripts/db-load-xml.ps1", "deny"),
+            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-dump-xml/scripts/../../db-load-xml/scripts/db-load-xml.ps1", "deny"),
+            ("bash", "python scripts/safe_apply.py --task TASK-1 --db test --confirm-applied", "allow"),
+            ("bash", "python scripts/safe_apply.py --task TASK-1 --db test --resolve-unknown-outcome x", "deny"),
+            ("bash", "python scripts/safe_apply.py --task TASK-1 --db test --baseline confirmed", "deny"),
             ("edit", ".v8-project.json", "deny"),
             ("edit", "pilot-control/TASK-1/review.md", "deny"),
             ("skill", "db-list", "allow"),
@@ -510,13 +519,15 @@ def check_kilo_permission_order(rep: Report) -> None:
         ],
         "1c-developer": [
             ("bash", "python scripts/bsl-check.py file.bsl", "allow"),
-            ("bash", "python scripts/safe_apply.py --help", "default"),
+            ("bash", "python scripts/safe_apply.py --help", "deny"),
+            ("bash", "powershell.exe -NoProfile -File .kilo/skills/form-add/scripts/form-add.ps1 -FormName X", "allow"),
+            ("bash", "powershell.exe -NoProfile -File .kilo/skills/form-add/../db-load-xml/scripts/db-load-xml.ps1", "deny"),
             ("edit", "projects/test/src/file.bsl", "allow"),
             ("edit", ".v8-project.json", "deny"),
         ],
         "1c-analyst": [
             ("bash", "python scripts/scope_hash.py --spec file.md", "allow"),
-            ("bash", "python scripts/safe_apply.py --help", "default"),
+            ("bash", "python scripts/safe_apply.py --help", "deny"),
             ("edit", "specs/TASK-1/03_solution_spec.md", "allow"),
             ("edit", "projects/test/src/file.bsl", "deny"),
             ("skill", "meta-info", "allow"),
@@ -946,6 +957,21 @@ def check_confirm_applied_regressions(rep: Report) -> None:
         rep.ok("confirm-applied: interrupted apply closed only by main+DB configuration check; scope/profile/capture enforced")
     else:
         rep.error(f"confirm-applied: {result.stdout[-1000:]} {result.stderr[-3000:]}")
+
+
+def check_operator_steps(rep: Report) -> None:
+    scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
+    tests = ["test_operator_confirm.py"] + (["test_agent_permissions.py"] if IS_SOURCE_REPO else [])
+    for name in tests:
+        result = subprocess.run([sys.executable, str(scripts / name)], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=300)
+        tail = (result.stdout + result.stderr)[-3000:]
+        if result.returncode != 0:
+            rep.error(f"operator-steps: {name}: {tail}")
+        elif "skipped" in tail and "OK (skipped" in tail:
+            rep.warn(f"operator-steps: {name}: часть проверок пропущена — {tail.strip().splitlines()[-1]}")
+        else:
+            rep.ok(f"operator-steps: {name}: agent route refused, operator terminal route works, bash rules checked")
 
 
 def check_load_probe_masking(rep: Report) -> None:
@@ -3775,6 +3801,7 @@ def main() -> int:
     check_v8path_regressions(rep)
     check_apply_batch_regressions(rep)
     check_confirm_applied_regressions(rep)
+    check_operator_steps(rep)
     check_load_probe_masking(rep)
     check_repository_setup_regressions(rep)
     check_repository_regressions(rep)

@@ -162,7 +162,8 @@ profile (`{{CONTEXT_DIR}}/rules/project-sources.md`), разрешены как 
   repository → БД; risk берётся из фактической `03_solution_spec.md`). Для `risk: high` apply
   состояние UNKNOWN не считается подтверждённым: `1c-do`/`1c-applier` спрашивают пользователя
   до делегирования, guard технически блокирует apply при UNKNOWN, и после явного подтверждения
-  task apply повторяется с `--baseline confirmed`. Автоматическая полная загрузка
+  пользователь сам повторяет task apply с `--baseline confirmed` в своём терминале (шаг
+  оператора: агентам флаг запрещён, скрипт требует ввод кода — `rules/apply-procedure.md`). Автоматическая полная загрузка
   конфигурации без явного действия пользователя запрещена; Partial task apply остаётся
   существующим механизмом для совместимого baseline (low/medium).
 

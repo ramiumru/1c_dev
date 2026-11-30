@@ -27,6 +27,9 @@ import safe_apply
 SCRIPTS = Path(__file__).resolve().parent
 PLAN = 'projects/demo/src/CommonModules/Demo/Ext/Module.bsl'
 SECRET = 'fixture-db-secret-42'
+# operator steps are confirmed in the operator's terminal (test_operator_confirm.py covers that);
+# here the confirmation is a fixture so the journal logic is exercised
+OPERATOR = {'by': 'operator-terminal', 'action': 'fixture', 'at': '2026-11-30T00:00:00+00:00', 'os_user': 'fixture'}
 REPO_ADDRESS = 'http://repo.invalid/demo_repo'
 REPO_USER = 'fixture-repo-user'
 REPO_SECRET_SUFFIX = '-"quoted"-secret-7'
@@ -115,7 +118,9 @@ class ApplyBatchTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         env = {f'FAKE_V8_{k.upper()}': v for k, v in modes.items()}
         with patch.dict(os.environ, env), patch.object(sys, 'argv', argv), \
-             patch.object(safe_apply, 'run_guard', return_value=0), redirect_stdout(out), redirect_stderr(err):
+             patch.object(safe_apply, 'run_guard', return_value=0), \
+             patch.object(safe_apply.operator_confirm, 'require', return_value=OPERATOR), \
+             redirect_stdout(out), redirect_stderr(err):
             code = safe_apply.main()
         return code, out.getvalue() + err.getvalue()
 
@@ -179,6 +184,7 @@ class ApplyBatchTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         runs = self.journal()['runs']
         self.assertIn('checked', runs[0]['resolution']['reason'])
+        self.assertEqual(runs[0]['resolution']['confirmed_by']['by'], 'operator-terminal')
 
     def test_killed_runner_leaves_started_stage_that_blocks(self):
         # the shell killed safe_apply mid-stage: the journal still says "started"

@@ -44,6 +44,7 @@ permission:
     "specs/**": allow
     ".opencode/logs/1c-analyst/**": allow
   bash:
+    "*": deny
     "python scripts/scope_hash.py --spec *": allow
     "py -3 scripts/scope_hash.py --spec *": allow
     "powershell.exe -NoProfile -File .opencode/skills/meta-info/scripts/meta-info.ps1 *": allow
