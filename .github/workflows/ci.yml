@@ -20,6 +20,8 @@ jobs:
         run: python -m compileall -q core/scripts core/skills
       - name: YAML frontmatter regression
         run: python core/scripts/test_frontmatter.py
+      - name: Operator confirmation (Windows console detection; NUL/pipe/file are not interactive)
+        run: python core/scripts/test_operator_confirm.py
       - name: Doctor
         run: python core/scripts/doctor.py
       - name: Validate (with smoke)
@@ -38,5 +40,7 @@ jobs:
         run: python -m compileall -q core/scripts core/skills
       - name: YAML frontmatter regression (pwsh preinstalled on ubuntu-latest)
         run: python core/scripts/test_frontmatter.py
+      - name: Operator confirmation (POSIX terminal route)
+        run: python core/scripts/test_operator_confirm.py
       - name: Validate (with smoke — installer must work with '/' separators)
         run: python core/scripts/validate.py

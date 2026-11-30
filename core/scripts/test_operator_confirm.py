@@ -36,14 +36,37 @@ PLAN = 'projects/demo/src/CommonModules/Demo/Ext/Module.bsl'
 HAS_PTY = os.name != 'nt'
 
 
+STDIN_KINDS = ('nul', 'pipe', 'file')
+PROMPT = 'Введите код'
+
+
+def run_agent(script, args, cwd, stdin_kind='nul'):
+    """Run a Harness script as an agent tool does: stdin is NUL (DEVNULL), a pipe or a regular
+    file — never a console. Returns (code, stdout, stderr)."""
+    cmd = [sys.executable, str(SCRIPTS / script), *args]
+    kwargs = dict(cwd=cwd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
+    if stdin_kind == 'nul':
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, **kwargs)
+    elif stdin_kind == 'pipe':
+        r = subprocess.run(cmd, input='ABC123\n', **kwargs)     # a guessed code on a pipe is not typing
+    else:
+        with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False, encoding='utf-8') as answer:
+            answer.write('ABC123\n')
+        try:
+            with open(answer.name, encoding='utf-8') as stream:
+                r = subprocess.run(cmd, stdin=stream, **kwargs)
+        finally:
+            os.unlink(answer.name)
+    return r.returncode, r.stdout, r.stderr
+
+
 def run_cli(script, args, cwd, tty_answer=None):
     """Run a Harness script as an agent does (stdin not a console) or, with tty_answer, in a
     pseudo-terminal where the 'operator' types tty_answer(code)."""
     cmd = [sys.executable, str(SCRIPTS / script), *args]
     if tty_answer is None:
-        r = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           encoding='utf-8', errors='replace', timeout=60)
-        return r.returncode, r.stdout + r.stderr
+        code, out, err = run_agent(script, args, cwd)
+        return code, out + err
     import pty
     master, slave = pty.openpty()
     p = subprocess.Popen(cmd, cwd=cwd, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -68,6 +91,59 @@ def run_cli(script, args, cwd, tty_answer=None):
     reader.join(timeout=5)
     os.close(master)
     return p.returncode, out + err.decode('utf-8', 'replace')
+
+
+class InteractiveDetection(unittest.TestCase):
+    """NUL, pipes and regular files are never interactive (on Windows NUL passes isatty())."""
+
+    def test_nul_device(self):
+        with open(os.devnull, encoding='utf-8') as stream:
+            self.assertFalse(operator_confirm._interactive(stream))
+
+    def test_pipe(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            with os.fdopen(read_fd, encoding='utf-8') as stream:
+                self.assertFalse(operator_confirm._interactive(stream))
+        finally:
+            os.close(write_fd)
+
+    def test_regular_file(self):
+        with tempfile.TemporaryFile('w+', encoding='utf-8') as stream:
+            self.assertFalse(operator_confirm._interactive(stream))
+
+    def test_isatty_alone_is_not_trusted(self):
+        # the Windows trap, portable: a stream that claims isatty() on a non-console handle
+        class ClaimsTty(io.TextIOWrapper):
+            def isatty(self):
+                return True
+        with open(os.devnull, 'rb') as raw:
+            stream = ClaimsTty(raw, encoding='utf-8')
+            try:
+                self.assertTrue(stream.isatty())
+                self.assertFalse(operator_confirm._interactive(stream))
+            finally:
+                stream.detach()
+
+    def test_closed_or_missing_stream(self):
+        self.assertFalse(operator_confirm._interactive(io.StringIO('x')))   # no file descriptor
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows console API')
+    def test_windows_nul_is_a_character_device_but_not_a_console(self):
+        with open('NUL', encoding='utf-8') as stream:
+            self.assertTrue(stream.isatty())                    # the trap: isatty() says yes
+            self.assertFalse(operator_confirm._windows_console(stream.fileno()))
+
+    @unittest.skipUnless(HAS_PTY, 'pseudo-terminal: POSIX only')
+    def test_posix_terminal_is_interactive(self):
+        import pty
+        master, slave = pty.openpty()
+        try:
+            with os.fdopen(slave, encoding='utf-8', closefd=False) as stream:
+                self.assertTrue(operator_confirm._interactive(stream))
+        finally:
+            os.close(slave)
+            os.close(master)
 
 
 class RequireUnit(unittest.TestCase):
@@ -134,6 +210,39 @@ class Fixture(unittest.TestCase):
 class AgentRoute(Fixture):
     """stdin is not a console: the steps are refused before any change."""
 
+    def assertRefusedWithoutPrompt(self, code, out, err):
+        self.assertEqual(code, safe_apply.OPERATOR_EXIT, out + err)
+        self.assertNotIn(PROMPT, err)
+        self.assertNotIn(PROMPT, out)
+        self.assertIn('своём терминале', out + err)
+
+    def test_every_non_console_input_is_refused_without_a_prompt(self):
+        journal = self.pending_run()
+        record = self.held_database()
+        steps = [
+            ('safe_apply.py', ['--task', TASK, '--db', 'demo-test', '--project-root', str(self.root),
+                               '--resolve-unknown-outcome', 'checked by the agent itself']),
+            ('safe_apply.py', ['--task', TASK, '--db', 'demo-test', '--project-root', str(self.root),
+                               '--baseline', 'confirmed']),
+            ('safe_apply.py', ['--task', TASK, '--db', 'demo-test', '--project-root', str(self.root),
+                               '--confirm-applied', '--baseline', 'confirmed']),
+            ('safe_repository.py', ['--project-root', str(self.root), '--reconcile', str(record),
+                                    '--reason', 'agent says nothing runs']),
+        ]
+        journal_before, profile_before = journal.read_bytes(), self.profile.read_bytes()
+        for kind in STDIN_KINDS:
+            for script, args in steps:
+                with self.subTest(stdin=kind, step=args[-2:]):
+                    code, out, err = run_agent(script, args, self.root, kind)
+                    if script == 'safe_repository.py':
+                        self.assertEqual(code, 7, out + err)
+                        self.assertNotIn(PROMPT, err)
+                    else:
+                        self.assertRefusedWithoutPrompt(code, out, err)
+                    self.assertEqual(journal.read_bytes(), journal_before)
+                    self.assertEqual(self.profile.read_bytes(), profile_before)
+                    self.assertEqual(safe_repository.db_lock_holder(self.root, 'demo-test')['receipt'], str(record))
+
     def test_resolve_unknown_outcome(self):
         journal = self.pending_run()
         before = journal.read_bytes()
@@ -190,14 +299,21 @@ class AgentRoute(Fixture):
 
     def test_repository_setup_binding_and_write(self):
         for flags in (['--binding-confirmed', 'yes'], ['--binding-confirmed', 'yes', '--allow-write', 'yes']):
-            code, out = run_cli('repository_setup.py', ['plan'] + self.setup_args(*flags), self.root)
-            self.assertEqual(code, 0, out)                        # planning is allowed
-            token = json.loads(out[out.index('{'):])['approval_token']
-            before = self.profile.read_bytes()
-            code, out = run_cli('repository_setup.py', ['save'] + self.setup_args(*flags, '--approve', token), self.root)
-            self.assertEqual(code, 7, out)
-            self.assertTrue(json.loads(out[out.index('{'):])['operator_required'])
-            self.assertEqual(self.profile.read_bytes(), before)
+            for kind in STDIN_KINDS:
+                with self.subTest(flags=flags, stdin=kind):
+                    code, out, err = run_agent('repository_setup.py', ['plan'] + self.setup_args(*flags), self.root, kind)
+                    self.assertEqual(code, 0, out + err)           # planning is allowed
+                    token = json.loads(out)['approval_token']      # stdout is exactly one JSON document
+                    before = self.profile.read_bytes()
+                    code, out, err = run_agent('repository_setup.py',
+                                               ['save'] + self.setup_args(*flags, '--approve', token), self.root, kind)
+                    self.assertEqual(code, 7, out + err)
+                    report = json.loads(out)
+                    self.assertEqual((report['status'], report['operator_required']), ('blocked', True))
+                    self.assertNotIn(PROMPT, err)                  # no code was offered
+                    self.assertNotIn(PROMPT, out)
+                    self.assertEqual(self.profile.read_bytes(), before)
+                    self.assertFalse((self.root / 'logs' / 'repository-setup').exists())
 
     def test_repository_setup_without_attestation_still_saves(self):
         code, out = run_cli('repository_setup.py', ['plan'] + self.setup_args('--repository-environment', 'test'), self.root)

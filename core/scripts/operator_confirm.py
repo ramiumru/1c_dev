@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import getpass
+import os
 import secrets
 import sys
 from datetime import datetime, timezone
@@ -31,9 +32,35 @@ class NotConfirmed(Exception):
     """Подтверждение оператора не получено; ничего не изменено."""
 
 
-def _interactive() -> bool:
+def _windows_console(fd: int) -> bool:
+    """Windows: isatty() is True for any character device, including NUL. Only a console input
+    handle answers GetConsoleMode."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
     try:
-        return bool(sys.stdin) and sys.stdin.isatty()
+        handle = msvcrt.get_osfhandle(fd)
+    except OSError:
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetConsoleMode.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel32.GetConsoleMode.restype = wintypes.BOOL
+    mode = wintypes.DWORD()
+    return bool(kernel32.GetConsoleMode(wintypes.HANDLE(handle), ctypes.byref(mode)))
+
+
+def _interactive(stream=None) -> bool:
+    """True only when standard input is a console the operator can type into:
+    POSIX — a terminal (isatty); Windows — a console input handle (GetConsoleMode), so NUL, pipes
+    and files are not interactive."""
+    stream = sys.stdin if stream is None else stream
+    try:
+        if not stream:
+            return False
+        fd = stream.fileno()
+        if os.name == "nt":
+            return _windows_console(fd)
+        return os.isatty(fd)
     except (AttributeError, ValueError, OSError):
         return False
 
