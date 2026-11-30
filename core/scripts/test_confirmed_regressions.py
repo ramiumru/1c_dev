@@ -44,6 +44,10 @@ class SkillsTests(unittest.TestCase):
             report = root / 'specs/TASK-TEST/06_change_report.md'
             report.parent.mkdir(parents=True)
             report.write_text('## Изменённые файлы\n- projects/pet/src/Reports/Report/Ext/ObjectModule.bsl\n', encoding='utf-8')
+            import review_fingerprint  # guard is a fixture; safe_apply still checks the reviewed snapshot
+            review = root / 'pilot-control/TASK-TEST/review.md'
+            review.parent.mkdir(parents=True)
+            review.write_text('```yaml\ncontent_hash: ' + review_fingerprint.compute(root, review_fingerprint.plan_for_task(root, 'TASK-TEST')) + '\n```\n', encoding='utf-8')
             events = []
             def guard(*a, **kw):
                 events.append('guard')

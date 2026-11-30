@@ -115,6 +115,8 @@ REQUIRED_FILES_SOURCE = [
     "core/scripts/test_confirm_applied.py",
     "core/scripts/operator_confirm.py",
     "core/scripts/test_operator_confirm.py",
+    "core/scripts/review_fingerprint.py",
+    "core/scripts/test_review_binding.py",
     "core/scripts/test_agent_permissions.py",
     "core/scripts/os_lock.py",
     "docs/experiments/repository-load-probe.ps1",
@@ -186,6 +188,8 @@ REQUIRED_FILES_INSTALLED = [
     "scripts/test_confirm_applied.py",
     "scripts/operator_confirm.py",
     "scripts/test_operator_confirm.py",
+    "scripts/review_fingerprint.py",
+    "scripts/test_review_binding.py",
     "scripts/os_lock.py",
     "scripts/test_development_preflight.py",
     "scripts/development_preflight.py",
@@ -974,6 +978,19 @@ def check_operator_steps(rep: Report) -> None:
             rep.ok(f"operator-steps: {name}: agent route refused, operator terminal route works, bash rules checked")
 
 
+def check_review_binding_regressions(rep: Report) -> None:
+    scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
+    result = subprocess.run([sys.executable, str(scripts / "test_review_binding.py")], capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=300)
+    tail = (result.stdout + result.stderr)[-3000:]
+    if result.returncode != 0:
+        rep.error(f"review-binding: {tail}")
+    elif "OK (skipped" in tail or "Ran 0 tests" in tail:
+        rep.warn(f"review-binding: тесты пропущены — {tail.strip().splitlines()[-1]}")
+    else:
+        rep.ok("review-binding: 06 within spec, review content_hash, reviewed snapshot loaded and recorded")
+
+
 def check_load_probe_masking(rep: Report) -> None:
     if not IS_SOURCE_REPO:
         return  # the operator probe ships with the harness sources only
@@ -1164,6 +1181,13 @@ def _make_review_file(control_dir: Path, task: str, scope_hash: str,
                       reviewed_at: str = "2026-01-01T12:00:00+00:00") -> Path:
     task_dir = control_dir / task
     task_dir.mkdir(parents=True, exist_ok=True)
+    content_line = ""
+    try:  # reviewer's content_hash of the 06 file list (review_fingerprint.py) when the fixture has one
+        import review_fingerprint
+        root = control_dir.parent
+        content_line = "content_hash: " + review_fingerprint.compute(root, review_fingerprint.plan_for_task(root, task)) + "\n"
+    except (ImportError, OSError, ValueError):
+        pass
     review = f"""# Review: {task}
 
 ```yaml
@@ -1172,7 +1196,7 @@ reviewed_by: {reviewed_by}
 reviewed_at: {reviewed_at}
 spec_version: {spec_version}
 scope_hash: {scope_hash}
-```
+{content_line}```
 """
     review_path = task_dir / "review.md"
     review_path.write_text(review, encoding="utf-8")
@@ -3802,6 +3826,7 @@ def main() -> int:
     check_apply_batch_regressions(rep)
     check_confirm_applied_regressions(rep)
     check_operator_steps(rep)
+    check_review_binding_regressions(rep)
     check_load_probe_masking(rep)
     check_repository_setup_regressions(rep)
     check_repository_regressions(rep)

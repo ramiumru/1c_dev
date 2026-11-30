@@ -898,6 +898,11 @@ class PowerShellRepositoryTests(unittest.TestCase):
         report = self.root / 'specs' / self.task / '06_change_report.md'
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text('## Изменённые файлы\n- ' + plan_file + '\n', encoding='utf-8')
+        import review_fingerprint  # guard is a fixture here; safe_apply still checks the reviewed snapshot
+        review = self.root / 'pilot-control' / self.task / 'review.md'
+        review.parent.mkdir(parents=True, exist_ok=True)
+        review.write_text('```yaml\ncontent_hash: ' + review_fingerprint.compute(self.root, [plan_file]) + '\n```\n',
+                          encoding='utf-8')
 
     def _prepare(self, mode='ok'):
         with patch.dict(os.environ, {'REPO_FAKE_MODE': mode}):

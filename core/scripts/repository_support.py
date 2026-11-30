@@ -473,7 +473,7 @@ def file_hashes(root, paths):
     return result
 
 
-def record_apply(root, task, db_id, files, config_src, confirmation=None, snapshot=None):
+def record_apply(root, task, db_id, files, config_src, confirmation=None, snapshot=None, review_content_hash=''):
     """Publication evidence of an applied change. confirmation: how an interrupted run was closed
     (safe_apply --confirm-applied: platform check of the main and database configuration).
     snapshot: {'profile_hash', 'file_hashes'} that passed that check — recorded as is, and refused
@@ -492,6 +492,8 @@ def record_apply(root, task, db_id, files, config_src, confirmation=None, snapsh
     data = {'state': 'applied', 'db': db_id, 'profile_hash': profile_hash,
             'objects': required_objects(config_src, files), 'file_hashes': hashes,
             'method': confirmation['method'] if confirmation else 'safe_apply load+update succeeded'}
+    if review_content_hash:
+        data['review_content_hash'] = review_content_hash
     if confirmation:
         data['confirmation'] = confirmation
     folder = receipt_root(root, task)

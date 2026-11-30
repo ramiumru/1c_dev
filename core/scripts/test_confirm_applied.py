@@ -168,8 +168,11 @@ class ConfirmAppliedTests(unittest.TestCase):
                     f'spec_version: 1\nscope_hash: {h}\n```\n' + body)
         self._write(f'specs/{task}/06_change_report.md', f'```yaml\nspec_version: 1\nscope_hash: {h}\n```\n'
                     '## Изменённые файлы\n' + ''.join(f'- {f}\n' for f in files))
+        import review_fingerprint
+        content = review_fingerprint.compute(self.root, list(files))
         self._write(f'pilot-control/{task}/review.md', '```yaml\nverdict: approved\nreviewed_by: 1c-reviewer\n'
-                    f'reviewed_at: 2026-11-20T11:00:00+03:00\nspec_version: 1\nscope_hash: {h}\n```\n')
+                    f'reviewed_at: 2026-11-20T11:00:00+03:00\nspec_version: 1\nscope_hash: {h}\n'
+                    f'content_hash: {content}\n```\n')
 
     def _write(self, rel, text):
         path = self.root / rel

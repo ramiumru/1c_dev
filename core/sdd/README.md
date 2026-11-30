@@ -68,6 +68,10 @@ scope_hash: null
 - `scope_hash` обязателен (непустой) в spec, `06_change_report.md` и `review.md`; все три
   должны совпадать (выход за scope блокируется);
 - `spec_version` в spec и review должны совпадать;
+- файлы «Изменённые файлы» 06 входят в «Затрагиваемые файлы» spec (один формат: полный путь
+  `projects/...` элементом списка); иначе apply блокируется;
+- положительное review содержит `content_hash` (review_fingerprint.py): точный список файлов 06
+  и их содержимое на момент проверки; изменение после review → новый review;
 - изменение спецификации или scope аннулирует подтверждение (`status` → `draft`,
   `approved_by`/`approved_at`/`scope_hash` → `null`);
 - `1c-developer` не начинает неподтверждённую реализацию;
@@ -318,6 +322,7 @@ reviewed_by: 1c-reviewer
 reviewed_at: <ISO 8601 с timezone, напр. 2026-01-01T12:00:00Z>
 spec_version: 1
 scope_hash: <hash>
+content_hash: <python scripts/review_fingerprint.py --task <TASK-ID>>
 ```
 
 ## Сверка со спецификацией

@@ -124,6 +124,7 @@ def cases(skills):
                 'python scripts/safe_apply.py --task TASK-1 --db test']},
         '1c-reviewer': {
             'allow': ['python scripts/scope_hash.py --spec specs/TASK-1/03_solution_spec.md',
+                      'python scripts/review_fingerprint.py --task TASK-1',
                       'python scripts/bsl-check.py projects/x/src/M.bsl'],
             'deny': common_negative + ['python scripts/safe_apply.py --task TASK-1 --db test']},
         '1c-do': {'allow': ['python scripts/build_summaries.py --project test'],

@@ -36,6 +36,7 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from scope_hash import compute_scope_hash
+import review_fingerprint
 
 UNICODE_USERNAME = "Администратор"
 
@@ -116,6 +117,7 @@ reviewed_by: 1c-reviewer
 reviewed_at: 2026-01-01T12:00:00+00:00
 spec_version: 1
 scope_hash: {h}
+content_hash: {review_fingerprint.compute(tdpath, review_fingerprint.plan_for_task(tdpath, task_id))}
 ```
 """
     (control_dir / "review.md").write_text(review, encoding="utf-8")

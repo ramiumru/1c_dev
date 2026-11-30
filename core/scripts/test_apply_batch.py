@@ -114,6 +114,12 @@ class ApplyBatchTests(unittest.TestCase):
         if not report.exists():
             report.parent.mkdir(parents=True)
             report.write_text('## Изменённые файлы\n- ' + PLAN + '\n', encoding='utf-8')
+        review = self.root / 'pilot-control' / task / 'review.md'
+        if not review.exists():  # the guard is a fixture here; safe_apply still checks content_hash
+            import review_fingerprint
+            review.parent.mkdir(parents=True, exist_ok=True)
+            review.write_text('```yaml\nverdict: approved\ncontent_hash: '
+                              + review_fingerprint.compute(self.root, [PLAN]) + '\n```\n', encoding='utf-8')
         argv = ['safe_apply.py', '--task', task, '--db', db, '--project-root', str(self.root), *extra]
         out, err = io.StringIO(), io.StringIO()
         env = {f'FAKE_V8_{k.upper()}': v for k, v in modes.items()}

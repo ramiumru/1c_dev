@@ -124,6 +124,10 @@ class EntryPointTests(Fixture):
         report = self.root / 'specs/TASK-DEMO/06_change_report.md'
         report.parent.mkdir(parents=True)
         report.write_text('## Изменённые файлы\n- ' + PLAN + '\n', encoding='utf-8')
+        import review_fingerprint  # guard is a fixture; safe_apply still checks the reviewed snapshot
+        review = self.root / 'pilot-control/TASK-DEMO/review.md'
+        review.parent.mkdir(parents=True, exist_ok=True)
+        review.write_text('```yaml\ncontent_hash: ' + review_fingerprint.compute(self.root, [PLAN]) + '\n```\n', encoding='utf-8')
         self.env = patch.dict(os.environ, {'PWSH': shutil.which('pwsh') or shutil.which('powershell'),
                                            'V8_CAPTURE_DIR': str(self.capture)})
         self.env.start()

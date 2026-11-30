@@ -433,6 +433,35 @@ def scope_hashes(root: Path, paths: list[str]) -> dict:
     return read_snapshot(root, paths)[0]
 
 
+def review_content_hash(root: Path, task: str) -> str:
+    """content_hash written by the reviewer in pilot-control/<TASK>/review.md ('' when absent)."""
+    path = root / "pilot-control" / task / "review.md"
+    if not path.is_file():
+        return ""
+    m = re.search(r"```yaml\s*\n(.*?)```", path.read_text(encoding="utf-8-sig", errors="replace"), re.S)
+    if not m:
+        return ""
+    hit = re.search(r"^content_hash:\s*([0-9a-fA-F]{64})\s*$", m.group(1), re.M)
+    return hit.group(1).lower() if hit else ""
+
+
+def check_reviewed_snapshot(root: Path, task: str, plan_files: list[str], snap_raw: dict):
+    """The snapshot about to be loaded/confirmed must be exactly what the review approved.
+    Returns (fingerprint, error text or '')."""
+    import review_fingerprint
+    stored = review_content_hash(root, task)
+    if not stored:
+        return "", ("review.md без content_hash — требуется повторный review "
+                    f"(python scripts/review_fingerprint.py --task {task}); Harness отпечаток за ревьюера не пишет")
+    try:
+        actual = review_fingerprint.from_hashes(plan_files, snap_raw)
+    except ValueError as exc:
+        return "", str(exc)
+    if actual != stored:
+        return actual, "список файлов 06 или их содержимое отличаются от проверенных в review (content_hash)"
+    return actual, ""
+
+
 def run_scope(root: Path, task: str, repo_db: dict, config_src: str, plan_files: list[str],
               file_hashes: dict = None) -> dict:
     from repository_support import fingerprint, required_objects
@@ -578,6 +607,15 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
             if recorded.get("files") != current["files"] or recorded.get("objects") != current["objects"]:
                 return block("состав файлов/объектов задачи отличается от прерванного прогона")
             changed = sorted(k for k in current["file_hashes"] if current["file_hashes"][k] != recorded.get("file_hashes", {}).get(k))
+            review_rel = f"pilot-control/{task}/review.md"
+            if review_rel in changed:
+                # a new review of the SAME files (old run, old review format, re-issued verdict) is no
+                # change of what was loaded: accepted only when its content_hash matches the snapshot
+                _rh, review_error = check_reviewed_snapshot(root, task, plan_files, snap_raw)
+                if not review_error and all(current["file_hashes"][p] == recorded.get("file_hashes", {}).get(p)
+                                            for p in plan_files):
+                    changed.remove(review_rel)
+                    basis += "; review переиздан для того же содержимого"
             if changed:
                 return block("после прерванного прогона изменены: " + ", ".join(changed))
         else:
@@ -588,6 +626,9 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
             if not set(current["objects"]) <= set(legacy["objects"]):
                 return block("объекты задачи шире объектов lock-refresh прерванного прогона")
         lock_basis = confirmed_lock_basis(root, task, repo_db, current["objects"])
+        reviewed_hash, review_error = check_reviewed_snapshot(root, task, plan_files, snap_raw)
+        if review_error:
+            return block(review_error)
     except (ValueError, OSError) as exc:
         return block(redact(str(exc)))
     if args.dry_run:
@@ -677,7 +718,8 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
     try:
         from repository_support import record_apply
         record_apply(root, task, db_id, plan_files, config_src, confirmation=confirmation,
-                     snapshot={"profile_hash": current["profile_hash"], "file_hashes": snap_raw})
+                     snapshot={"profile_hash": current["profile_hash"], "file_hashes": snap_raw},
+                     review_content_hash=reviewed_hash)
         (evidence / "confirmation.json").write_text(json.dumps(confirmation, ensure_ascii=False, indent=2), encoding="utf-8")
     except (OSError, ValueError) as exc:
         return block(f"запись evidence не удалась: {redact(str(exc))}")
@@ -941,6 +983,14 @@ def _main(held: list) -> int:
     if guard_exit != 0:
         return 1
 
+    # 5a. The snapshot that is checked against the review is the one loaded and recorded:
+    # read once now; after the stages the files are read again (evidence only if unchanged).
+    snap_raw, _snap_norm = read_snapshot(project_root_path, scope_paths(task, plan_files))
+    reviewed_hash, review_error = check_reviewed_snapshot(project_root_path, task, plan_files, snap_raw)
+    if review_error:
+        print(f"ERROR: {review_error}. Загрузка не запускается.", file=sys.stderr)
+        return 1
+
     if db.get("repository", {}).get("enabled"):
         from safe_repository import before_apply
         try:
@@ -959,7 +1009,7 @@ def _main(held: list) -> int:
         # Fallback: harness skills (for development)
         skills_dir = find_skills_dir(ROOT)
     ps_args_load = build_ps_args(db, config_src, files_rel, is_update=False)
-    scope = None
+    scope = {"files": sorted(plan_files), "file_hashes": snap_raw, "review_content_hash": reviewed_hash}
     if db.get("repository", {}).get("enabled"):
         # The load into a repository-bound infobase gets the same validated repository profile as
         # the lock-refresh (address + names of credential variables; windows-user-env values are
@@ -967,7 +1017,8 @@ def _main(held: list) -> int:
         try:
             from repository_support import profile as repository_profile
             repo_db = repository_profile(project_root_path, db_id, "lock")
-            scope = run_scope(project_root_path, task, repo_db, config_src, plan_files)
+            scope = dict(run_scope(project_root_path, task, repo_db, config_src, plan_files, file_hashes=snap_raw),
+                         review_content_hash=reviewed_hash)
         except (ValueError, OSError) as exc:
             print(f"ERROR repository profile for load: {redact(str(exc))}", file=sys.stderr)
             return 2
@@ -1014,10 +1065,23 @@ def _main(held: list) -> int:
         print("Восстановление — ручная процедура (внешний backup).")
         return 1
 
+    # 8. Were the files changed while the stages ran? The platform may have read either version.
+    again_raw, _ = read_snapshot(project_root_path, scope_paths(task, plan_files))
+    moved = sorted(k for k in snap_raw if again_raw.get(k) != snap_raw[k])
+    if moved:
+        journal.run["sources_changed_during_apply"] = moved
+        journal._save()
+        print(f"ERROR: во время apply изменились {', '.join(moved)}: загружена может быть любая версия. "
+              "Evidence для помещения не записано. Верните проверенную версию или пройдите повторный "
+              "review, затем повторите apply.", file=sys.stderr)
+        return 1
+
     if db.get("repository", {}).get("enabled"):
         from repository_support import record_apply
         try:
-            record_apply(project_root_path, task, db_id, plan_files, config_src)
+            record_apply(project_root_path, task, db_id, plan_files, config_src,
+                         snapshot={"profile_hash": scope["profile_hash"], "file_hashes": snap_raw},
+                         review_content_hash=reviewed_hash)
         except (OSError, ValueError) as exc:
             print(f"ERROR: БД уже обновлена, но запись evidence не удалась: {exc}. "
                   "Не повторять apply автоматически; помещение требует диагностики.", file=sys.stderr)

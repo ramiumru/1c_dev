@@ -52,9 +52,14 @@ except ImportError:
     compute_scope_hash_from_file = None
     validate_hash_format = None
 try:
-    from plan_parser import parse_plan_from_file
+    from plan_parser import parse_plan_from_file, parse_spec_files
 except ImportError:
     parse_plan_from_file = None
+    parse_spec_files = None
+try:
+    import review_fingerprint
+except ImportError:
+    review_fingerprint = None
 
 
 def _find_root(start: Path) -> Path:
@@ -403,6 +408,7 @@ class Guard:
             return
         review_text = _read_text(review_path)
         review_meta = _parse_yaml_block(review_text)
+        self._review_meta = review_meta
 
         verdict = str(review_meta.get("verdict", "")).strip().lower()
         if verdict != "approved":
@@ -463,6 +469,8 @@ class Guard:
             plan_files, errors = parse_plan_from_file(report_path, config_src, self.project_root)
             for e in errors:
                 self.fail(e)
+            if plan_files:
+                self.check_plan_within_spec(task, plan_files, config_src)
             return plan_files
         # Fallback (не должно использоваться)
         text = _read_text(report_path)
@@ -494,6 +502,48 @@ class Guard:
                 self.fail(f"план: файл вне configSrc '{config_src}' заблокирован: '{p}'")
             plan_files.append(p)
         return plan_files
+
+    def check_plan_within_spec(self, task: str, plan_files: list[str], config_src: str) -> None:
+        """Every file of 06 «Изменённые файлы» must be listed in the approved spec «Затрагиваемые
+        файлы» (same parser and path format: projects/..., "/" separators, exact match)."""
+        spec_path = self.specs_dir / task / "03_solution_spec.md"
+        if parse_spec_files is None or not spec_path.exists():
+            self.fail("spec: согласованные границы недоступны — apply заблокирован")
+            return
+        spec_files, errors = parse_spec_files(_read_text(spec_path), config_src)
+        if errors:
+            self.fail("spec: раздел «Затрагиваемые файлы» не разбирается однозначно — нужен список полных "
+                      "путей projects/... (по одному в элементе списка): " + "; ".join(errors))
+            return
+        outside = [p for p in plan_files if p not in set(spec_files)]
+        if outside:
+            self.fail(f"план: файлы вне согласованной spec («Затрагиваемые файлы»): {outside} — "
+                      "расширение scope требует новой spec и review")
+
+    def check_review_content(self, task: str, plan_files: list[str]) -> None:
+        """review.md must carry content_hash of the exact 06 file list and contents it approved
+        (review_fingerprint.py). The guard recomputes and compares; it never writes the value."""
+        meta = getattr(self, "_review_meta", None)
+        if not task or meta is None or not plan_files:
+            return
+        stored = str(meta.get("content_hash", "")).strip().lower()
+        hint = (f"ревьюер выполняет `python scripts/review_fingerprint.py --task {task}` и включает строку "
+                "content_hash в заключение; Harness отпечаток за ревьюера не записывает")
+        if not stored or stored in ("null", "none"):
+            self.fail("SDD: review.md без content_hash (формат до review-content-v1) — требуется повторный "
+                      "review: " + hint)
+            return
+        if review_fingerprint is None:
+            self.fail("SDD: review_fingerprint.py недоступен — content_hash не проверен")
+            return
+        try:
+            actual = review_fingerprint.compute(self.project_root, plan_files)
+        except (OSError, ValueError) as exc:
+            self.fail(f"SDD: content_hash не вычисляется: {exc}")
+            return
+        if actual != stored:
+            self.fail("SDD: список файлов 06 или их содержимое изменены после review (content_hash не "
+                      "совпадает) — требуется повторный review: " + hint)
 
     def check_cli_files_match(self, plan_files: list[str], op: str) -> None:
         """CLI --files должен совпадать с планом. Только для load-xml.
@@ -626,6 +676,7 @@ class Guard:
         self.check_sdd(task)
         self.check_baseline()
         plan_files = self.check_plan_files(task, getattr(self, '_db_record', {}))
+        self.check_review_content(task, plan_files)
         self.check_cli_files_match(plan_files, op)
         if op not in READ_ONLY_OPS:
             self.check_backup(task, self._db_id, getattr(self, '_db_record', {}))

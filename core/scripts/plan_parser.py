@@ -40,7 +40,8 @@ def extract_section(text: str, header: str = "Изменённые файлы") 
 
 
 def parse_plan_from_report(report_text: str, config_src: str = "",
-                           project_root: Path = None) -> tuple[list[str], list[str]]:
+                           project_root: Path = None, header: str = "Изменённые файлы",
+                           label: str = "план") -> tuple[list[str], list[str]]:
     """Разобрать apply-план из текста 06_change_report.md.
 
     Аргументы:
@@ -55,9 +56,9 @@ def parse_plan_from_report(report_text: str, config_src: str = "",
     errors: list[str] = []
 
     # 1. Найти раздел
-    section = extract_section(report_text, "Изменённые файлы")
+    section = extract_section(report_text, header)
     if not section.strip():
-        errors.append("план: раздел «Изменённые файлы» отсутствует или пуст — apply заблокирован")
+        errors.append(f"{label}: раздел «{header}» отсутствует или пуст — apply заблокирован")
         return [], errors
 
     # 2. Извлечь пути только из элементов Markdown-списка
@@ -74,12 +75,12 @@ def parse_plan_from_report(report_text: str, config_src: str = "",
         if m:
             raw_paths.append(m.group(1))
         elif re.match(r"^[-*]\s+", line):
-            errors.append(f"план: некорректный элемент списка, нужен полный путь projects/...: {line}")
+            errors.append(f"{label}: некорректный элемент списка, нужен полный путь projects/...: {line}")
         # Описательный текст без маркера списка не входит в план.
 
     # 3. Проверить непустой список
     if not raw_paths:
-        errors.append("план: раздел «Изменённые файлы» не содержит элементов списка — apply заблокирован")
+        errors.append(f"{label}: раздел «{header}» не содержит элементов списка — apply заблокирован")
         return [], errors
 
     # 4. Нормализация и валидация каждого пути
@@ -93,52 +94,59 @@ def parse_plan_from_report(report_text: str, config_src: str = "",
 
         # Дубликат
         if path_norm in seen:
-            errors.append(f"план: дубликат пути '{path_str}'")
+            errors.append(f"{label}: дубликат пути '{path_str}'")
             continue
         seen.add(path_norm)
 
         # Wildcards
         if "*" in path_norm or "?" in path_norm:
-            errors.append(f"план: wildcard в пути заблокирован: '{path_str}'")
+            errors.append(f"{label}: wildcard в пути заблокирован: '{path_str}'")
             continue
 
         # Абсолютный путь (Windows или POSIX)
         if path_norm.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", path_norm):
-            errors.append(f"план: абсолютный путь заблокирован: '{path_str}'")
+            errors.append(f"{label}: абсолютный путь заблокирован: '{path_str}'")
             continue
 
         # Path traversal
         if ".." in path_norm.split("/"):
-            errors.append(f"план: path traversal заблокирован: '{path_str}'")
+            errors.append(f"{label}: path traversal заблокирован: '{path_str}'")
             continue
 
         # Пустой путь
         if not path_norm.strip():
-            errors.append("план: пустой путь заблокирован")
+            errors.append(f"{label}: пустой путь заблокирован")
             continue
 
         # Каталог вместо файла (нет расширения или заканчивается на /)
         if path_norm.endswith("/"):
-            errors.append(f"план: каталог вместо файла заблокирован: '{path_str}'")
+            errors.append(f"{label}: каталог вместо файла заблокирован: '{path_str}'")
             continue
 
         # Файл вне configSrc
         if config_src_norm and not path_norm.startswith(config_src_norm + "/"):
-            errors.append(f"план: файл вне configSrc '{config_src_norm}' заблокирован: '{path_str}'")
+            errors.append(f"{label}: файл вне configSrc '{config_src_norm}' заблокирован: '{path_str}'")
             continue
 
         # Существование файла (если project_root задан)
         if project_root is not None:
             if not (project_root / path_norm).exists():
-                errors.append(f"план: файл отсутствует: '{path_str}'")
+                errors.append(f"{label}: файл отсутствует: '{path_str}'")
                 continue
 
         plan_files.append(path_norm)
 
     if not plan_files and not errors:
-        errors.append("план: не удалось извлечь ни одного валидного файла — apply заблокирован")
+        errors.append(f"{label}: не удалось извлечь ни одного валидного файла — apply заблокирован")
 
     return plan_files, errors
+
+
+def parse_spec_files(spec_text: str, config_src: str = "") -> tuple[list[str], list[str]]:
+    """Согласованные границы: раздел «Затрагиваемые файлы» 03_solution_spec.md в том же формате,
+    что и план 06 (элементы списка с полным путём projects/..., тот же нормализатор). Файлы могут
+    ещё не существовать на момент согласования, поэтому существование не проверяется."""
+    return parse_plan_from_report(spec_text, config_src, None, header="Затрагиваемые файлы", label="spec")
 
 
 def parse_plan_from_file(report_path: Path, config_src: str = "",
