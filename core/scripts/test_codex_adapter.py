@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Codex real-installer regressions; --source-only checks source contracts on Linux."""
+"""Codex real-installer regressions; --source-only checks source contracts on Linux.
+
+The clean-install test runs the installed validate.py --skip-smoke. The four heavy
+regression suites (apply-batch, confirm-applied, review-binding, repository) are
+skipped there only after the test proves that the installed copies of every script
+and every skill script are byte-identical to the sources and that the Codex layout
+resolves skills to .agents/skills. The source validate.py runs those suites on the
+same bytes before this test, so the nested run would only repeat them.
+"""
 import argparse
 import hashlib
 import json
@@ -15,6 +23,61 @@ from codex_layout import AGENT_NAMES, check_layout, load_toml
 
 ROOT = Path(__file__).resolve().parents[2]
 PWSH = shutil.which('pwsh') or shutil.which('powershell')
+
+# Suites the source validate.py already runs on the same bytes; see module docstring.
+DUPLICATED_SUITES = ('apply-batch', 'confirm-applied', 'review-binding', 'repository')
+# Measured: the installed validate.py --skip-smoke takes about 20 s without the
+# duplicated suites and about 260 s with them (Linux, 2 CPU).
+NESTED_VALIDATE_TIMEOUT = 120
+DOCTOR_TIMEOUT = 90
+
+
+def run_bounded(args, timeout, label, **kwargs):
+    """subprocess.run whose timeout is an assertion failure with the output tail."""
+    try:
+        return subprocess.run(args, capture_output=True, text=True, encoding='utf-8',
+                              errors='replace', timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout or ''
+        err = exc.stderr or ''
+        if isinstance(out, bytes):
+            out = out.decode('utf-8', 'replace')
+        if isinstance(err, bytes):
+            err = err.decode('utf-8', 'replace')
+        tail = (out + err)[-4000:].strip() or '(no output)'
+        raise AssertionError(f'{label}: exceeded the {timeout} s limit; output tail:\n{tail}') from None
+
+
+def build_artifact(path):
+    """Same rule as install.ps1: local Python caches are not installed resources."""
+    return path.suffix in ('.pyc', '.pyo') or '__pycache__' in path.parts
+
+
+def duplication_problems(target):
+    """Why the installed suites are not byte-identical to the source run, or []."""
+    target = Path(target)
+    problems = []
+    for installed in sorted((target / 'scripts').glob('*.py')):
+        source = ROOT / 'core/scripts' / installed.name
+        if not source.is_file():
+            problems.append(f'scripts/{installed.name}: no source counterpart')
+        elif installed.read_bytes() != source.read_bytes():
+            problems.append(f'scripts/{installed.name}: differs from core/scripts')
+    for source in sorted((ROOT / 'core/skills').glob('*/scripts/**/*')):
+        if not source.is_file() or build_artifact(source):
+            continue
+        rel = source.relative_to(ROOT / 'core/skills')
+        installed = target / '.agents/skills' / rel
+        if not installed.is_file() or installed.read_bytes() != source.read_bytes():
+            problems.append(f'.agents/skills/{rel.as_posix()}: missing or differs')
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('_installed_safe_apply', target / 'scripts/safe_apply.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    resolved = module.find_skills_dir(target)
+    if resolved != target / '.agents/skills':
+        problems.append(f'find_skills_dir resolves {resolved}, not .agents/skills')
+    return problems
 
 
 def digest(data):
@@ -71,6 +134,94 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(all(isinstance(v, str) and v for v in roles.values()))
 
 
+class BoundsTests(unittest.TestCase):
+    """Timeouts are explicit failures; skipping a suite needs proof and stays visible."""
+
+    def test_timeout_is_an_assertion_with_the_output_tail(self):
+        child = [os.sys.executable, '-c', 'import sys,time; print("marker-before-hang", flush=True); time.sleep(30)']
+        with self.assertRaises(AssertionError) as caught:
+            run_bounded(child, 2, 'sleeping child')
+        message = str(caught.exception)
+        self.assertIn('sleeping child: exceeded the 2 s limit', message)
+        self.assertIn('marker-before-hang', message)
+
+    def test_outer_validate_reports_codex_timeout_as_error(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('_validate_under_test', ROOT / 'core/scripts/validate.py')
+        validate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validate)
+        calls = []
+
+        def hang(cmd, **kwargs):
+            # No real child: the real command would start this test file again.
+            calls.append(kwargs.get('timeout'))
+            raise subprocess.TimeoutExpired(cmd, kwargs.get('timeout'), output='partial-adapter-output')
+
+        from unittest import mock
+        rep = validate.Report()
+        with mock.patch.object(validate.subprocess, 'run', hang):
+            validate.check_codex_adapter(rep, skip_smoke=True)
+        self.assertEqual(calls, [validate.CODEX_ADAPTER_TIMEOUT])
+        self.assertEqual(rep.oks, [])
+        self.assertEqual(len(rep.errors), 1)
+        self.assertIn(f'codex-adapter: превышен лимит {validate.CODEX_ADAPTER_TIMEOUT} с', rep.errors[0])
+        self.assertIn('partial-adapter-output', rep.errors[0])
+
+    def fake_install(self, root):
+        shutil.copytree(ROOT / 'core/scripts', root / 'scripts',
+                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        shutil.copytree(ROOT / 'core/skills', root / '.agents/skills',
+                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+
+    def test_duplication_needs_identical_scripts_skills_and_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_install(root)
+            self.assertEqual(duplication_problems(root), [])
+            # A local bytecode cache in the sources (compileall, py_compile) is not a resource.
+            cache = ROOT / 'core/skills/cf-edit/scripts/__pycache__'
+            created = not cache.exists()
+            cache.mkdir(exist_ok=True)
+            marker = cache / 'codex-adapter-probe.cpython-0.pyc'
+            marker.write_bytes(b'probe')
+            try:
+                self.assertEqual(duplication_problems(root), [])
+            finally:
+                marker.unlink()
+                if created:
+                    cache.rmdir()
+            (root / 'scripts/safe_apply.py').write_bytes((root / 'scripts/safe_apply.py').read_bytes() + b'\n# local\n')
+            skill = next(p for p in sorted((root / '.agents/skills').glob('*/scripts/*.ps1')))
+            skill.write_bytes(skill.read_bytes() + b'\n# local\n')
+            problems = duplication_problems(root)
+            self.assertIn('scripts/safe_apply.py: differs from core/scripts', problems)
+            self.assertTrue(any(skill.name in p for p in problems), problems)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_install(root)
+            (root / '.kilo/skills').mkdir(parents=True)
+            self.assertTrue(any('find_skills_dir' in p for p in duplication_problems(root)))
+
+    def test_skip_suite_accepts_only_heavy_suites_and_warns(self):
+        script = str(ROOT / 'core/scripts/validate.py')
+        bad = subprocess.run([os.sys.executable, script, '--skip-suite', 'operator-steps'],
+                             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30)
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('_validate_choices', ROOT / 'core/scripts/validate.py')
+        validate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validate)
+        self.assertEqual(tuple(validate.SKIPPABLE_SUITES), DUPLICATED_SUITES)
+        source = (ROOT / 'core/scripts/validate.py').read_text(encoding='utf-8-sig')
+        self.assertIn('rep.warn(f"{name}: пропущен по --skip-suite', source)
+        for name, check in (('apply-batch', 'check_apply_batch_regressions'),
+                            ('confirm-applied', 'check_confirm_applied_regressions'),
+                            ('review-binding', 'check_review_binding_regressions'),
+                            ('repository', 'check_repository_regressions')):
+            self.assertIn(f'suite("{name}", {check})', source)
+            self.assertNotIn(f'    {check}(rep)\n', source)
+
+
 class InstalledTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -102,17 +253,24 @@ class InstalledTests(unittest.TestCase):
         result = subprocess.run([PWSH, '-NoProfile', '-File', str(command), '-ObjectPath', str(xml)],
                                 cwd=self.target, capture_output=True, text=True, encoding='utf-8', timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for script in ('doctor.py', 'validate.py'):
-            args = [os.sys.executable, str(self.target / 'scripts' / script)]
-            timeout = 90
-            if script == 'validate.py':
-                args.append('--skip-smoke')
-                # Installed validation still runs the apply and repository suites.
-                timeout = 240
-            env = dict(os.environ, PYTHONPYCACHEPREFIX=str(Path(self.temp.name) / 'pycache'))
-            result = subprocess.run(args, cwd=self.target, env=env, capture_output=True,
-                                    text=True, encoding='utf-8', timeout=timeout)
-            self.assertEqual(result.returncode, 0, result.stdout[-6000:] + result.stderr)
+        env = dict(os.environ, PYTHONPYCACHEPREFIX=str(Path(self.temp.name) / 'pycache'))
+        result = run_bounded([os.sys.executable, str(self.target / 'scripts/doctor.py')],
+                             DOCTOR_TIMEOUT, 'installed doctor.py', cwd=self.target, env=env)
+        self.assertEqual(result.returncode, 0, result.stdout[-6000:] + result.stderr)
+        problems = duplication_problems(self.target)
+        self.assertEqual(problems, [], 'installed copy differs from the sources; '
+                         'the heavy suites are not proven duplicated')
+        args = [os.sys.executable, str(self.target / 'scripts/validate.py'), '--skip-smoke']
+        for name in DUPLICATED_SUITES:
+            args += ['--skip-suite', name]
+        result = run_bounded(args, NESTED_VALIDATE_TIMEOUT, 'installed validate.py --skip-smoke',
+                             cwd=self.target, env=env)
+        self.assertEqual(result.returncode, 0, result.stdout[-6000:] + result.stderr)
+        self.assertIn('mode: installed', result.stdout)
+        for name in DUPLICATED_SUITES:
+            self.assertIn(f'WARN {name}: пропущен по --skip-suite', result.stdout)
+        self.assertIn('operator-steps:', result.stdout)
+        self.assertIn('repository-setup:', result.stdout)
         manifest = json.loads((self.target / '.ai-rules.json').read_bytes().decode('utf-8-sig'))
         entries = {f['path']: f for f in manifest['files']}
         for rel in ('.codex/agents/1c-developer.toml', '.agents/skills/meta-info/SKILL.md'):
@@ -174,6 +332,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     suite = unittest.TestSuite()
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(SourceTests))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(BoundsTests))
     if not args.source_only:
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(InstalledTests))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
