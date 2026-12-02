@@ -47,8 +47,12 @@ mode = os.environ.get('FAKE_V8_' + stage.upper(), 'ok')
 if mode == 'hang':
     time.sleep(30)
 time.sleep(float(os.environ.get('FAKE_V8_' + stage.upper() + '_SLEEP', '0')))
+creds = [os.environ.get(n, '') for n in ('DEMO_DB_PASSWORD', 'DEMO_REPO_USER', 'DEMO_REPO_PASSWORD')]
+leak = ['credentials: ' + ' | '.join(creds), 'joined: ' + ''.join(creds), 'argv: ' + ' '.join(args)]
 lines = {'ok': [], 'repo_conn': ['Соединение с хранилищем конфигурации не установлено'],
-         'nodump': [], 'hang': [], 'error': ['Ошибка обновления конфигурации базы данных']}[mode]
+         'nodump': [], 'hang': [], 'error': ['Ошибка обновления конфигурации базы данных'], 'leak': leak}[mode]
+if mode == 'leak':
+    sys.stderr.write('stderr ' + '\n'.join(leak) + '\n')
 if mode == 'repo_conn' and '/ConfigurationRepositoryF' in args:
     secret = next(a.removeprefix('/ConfigurationRepositoryP') for a in args
                   if a.startswith('/ConfigurationRepositoryP'))
@@ -65,7 +69,7 @@ sys.exit(1 if mode == 'error' else 0)
 def inline_update_runner():
     """Run the update runner in this process (for tests whose stage doubles patch run_skill)."""
     return patch.object(safe_apply, '_spawn_update_runner',
-                        side_effect=lambda root, task, db, run_id: safe_apply.run_update_job(root, task, db, run_id))
+                        side_effect=lambda root, task, db, run_id, token: safe_apply.run_update_job(root, task, db, run_id, token))
 
 
 def lose_update_runner(seconds=60):
@@ -75,8 +79,8 @@ def lose_update_runner(seconds=60):
     import time as _time
     real = safe_apply._spawn_update_runner
 
-    def spawn(root, task, db_id, run_id):
-        real(root, task, db_id, run_id)
+    def spawn(root, task, db_id, run_id, token):
+        real(root, task, db_id, run_id, token)
         run_dir = safe_apply.update_run_dir(Path(root), task, run_id)
         end = _time.monotonic() + seconds
         while _time.monotonic() < end:

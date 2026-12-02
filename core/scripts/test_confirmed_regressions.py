@@ -40,8 +40,8 @@ class SkillsTests(unittest.TestCase):
             update.parent.mkdir(parents=True)
             update.write_text('# HARNESS_STAGE_PROTOCOL: 1\n# HARNESS_UPDATE_FINISH_SIGNAL: 1\n', encoding='utf-8')
             (root / '.v8-project.json').write_text(json.dumps({'databases': [{
-                'id': 'test', 'type': 'file', 'path': str(root / 'fake-db'),
-                'configSrc': 'projects/pet/src'}]}), encoding='utf-8')
+                'id': 'test', 'type': 'file', 'path': str(root / 'fake-db'), 'environment': 'test',
+                'password_mode': 'none', 'configSrc': 'projects/pet/src'}]}), encoding='utf-8')
             module = root / 'projects/pet/src/Reports/Report/Ext/ObjectModule.bsl'
             module.parent.mkdir(parents=True)
             module.write_text('// fixture', encoding='utf-8')
@@ -51,7 +51,7 @@ class SkillsTests(unittest.TestCase):
             import review_fingerprint  # guard is a fixture; safe_apply still checks the reviewed snapshot
             review = root / 'pilot-control/TASK-TEST/review.md'
             review.parent.mkdir(parents=True)
-            review.write_text('```yaml\ncontent_hash: ' + review_fingerprint.compute(root, review_fingerprint.plan_for_task(root, 'TASK-TEST')) + '\n```\n', encoding='utf-8')
+            review.write_text('```yaml\nverdict: approved\ncontent_hash: ' + review_fingerprint.compute(root, review_fingerprint.plan_for_task(root, 'TASK-TEST')) + '\n```\n', encoding='utf-8')
             events = []
             def guard(*a, **kw):
                 events.append('guard')

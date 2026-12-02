@@ -360,6 +360,7 @@ LEGACY_JOURNAL = "apply-run.json"  # one file per task shared by all databases (
 class ApplyJournal:
     def __init__(self, project_root: Path, task: str, db_id: str, path: Path = None):
         self.path = Path(path) if path else journal_path(project_root, task, db_id)
+        self.root = Path(project_root)
         self.db_id = db_id
         self.data = {"runs": []}
         if self.path.is_file():
@@ -422,7 +423,13 @@ class ApplyJournal:
             return
         with journal_mutex(self.path):
             self.reload()
-            for run, _why in self.unresolved():
+            runs = [run for run, _why in self.unresolved()]
+            # after the attestation and under the mutex the launch fence also takes: retire every
+            # update request of these runs (poisoned claim) — refused while a runner lives,
+            # then nothing is written
+            for run in runs:
+                retire_update_request(self.root, run)
+            for run in runs:
                 run["resolution"] = {"at": _utc_now(), "reason": reason, "resolved_from_task": by_task,
                                      "confirmed_by": operator}
             self._save()
@@ -510,14 +517,127 @@ def update_run_dir(root: Path, task: str, run_id: str) -> Path:
     return root / "pilot-control" / task / "update-runs" / run_id
 
 
-def update_profile_digest(db: dict) -> str:
-    """What the update command is built from (connection, credential NAMES, platform, extension).
-    A runner refuses to launch when the profile changed after the request."""
+RUNNER_TOKEN_ENV = "HARNESS_UPDATE_RUNNER_TOKEN"
+
+
+def _sha256_text(text: str) -> str:
     import hashlib
-    fields = ("type", "server", "ref", "path", "username", "username_env", "password_mode", "password_env",
-              "extension", "__v8path", "apply_update_timeout_seconds")
-    data = {k: db.get(k) for k in fields}
-    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def admission_digest(root: Path, db_id: str) -> str:
+    """Every fact of the profile the apply was admitted with: the whole database record as stored
+    (environment, allow_apply, connection, credential names, platform, limits, repository) plus
+    the workspace-level environment and v8path. Any change after the request stops the launch."""
+    cfg = json.loads((root / ".v8-project.json").read_text(encoding="utf-8-sig"))
+    entries = [d for d in (cfg.get("databases") or []) if isinstance(d, dict) and d.get("id") == db_id]
+    if len(entries) != 1:
+        raise ValueError(f"база '{db_id}' не найдена в реестре однозначно")
+    data = {"database": entries[0], "environment": cfg.get("environment"), "v8path": cfg.get("v8path")}
+    return _sha256_text(json.dumps(data, ensure_ascii=False, sort_keys=True))
+
+
+def admission_problem(root: Path, task: str, db_id: str, run: dict, stage: dict) -> str:
+    """Re-check, right before the deferred UpdateDBCfg, what admitted the apply: the environment
+    policy of the guard (production refused, server bases need allow_apply, credential model,
+    no extension), the unchanged profile record and the reviewed content. '' when admitted."""
+    try:
+        cfg = json.loads((root / ".v8-project.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return f"реестр баз не читается: {exc}"
+    import applier_guard
+    guard = applier_guard.Guard(config=root / ".v8-project.json", specs_dir=root / "specs",
+                                control_dir=root / "pilot-control", project_root=root)
+    guard.check_environment(cfg, db_id)
+    if guard.failures:
+        return "допуск базы: " + "; ".join(guard.failures)
+    try:
+        if admission_digest(root, db_id) != stage.get("admission_digest"):
+            return "профиль базы изменился после запроса обновления"
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    review_path = root / "pilot-control" / task / "review.md"
+    try:
+        verdict = str(applier_guard._parse_yaml_block(review_path.read_text(encoding="utf-8-sig"))
+                      .get("verdict", "")).strip().lower()
+    except OSError:
+        verdict = ""
+    if verdict != "approved":
+        return f"review: verdict='{verdict}' — требуется 'approved'"
+    # the review that admitted the run still stands: same content fingerprint as recorded at the
+    # load (a re-issued review of other content, or none, stops the update). Live source edits are
+    # not a launch question: the update applies the loaded (reviewed) snapshot; they are caught
+    # when the evidence is written (sources_changed_during_apply).
+    if review_content_hash(root, task) != run.get("scope", {}).get("review_content_hash"):
+        return "review: content_hash в review.md отличается от проверенного в этом прогоне"
+    return ""
+
+
+def credential_values(db: dict) -> list:
+    """Credential values this run can see (database and repository), for masking runner output."""
+    values = []
+    for section in (db, db.get("repository") or {}):
+        for key in ("password_env", "username_env"):
+            name = str(section.get(key) or "").strip()
+            if name and os.environ.get(name):
+                values.append(os.environ[name])
+        if section.get("username"):
+            values.append(str(section["username"]))
+    return sorted({v for v in values if v}, key=len, reverse=True)
+
+
+def mask_values(text: str, secrets) -> str:
+    """Replace every occurrence of every secret with ***, also where values overlap or nest
+    (all matched spans are merged before replacing, so no fragment of a value stays)."""
+    if not text or not secrets:
+        return text
+    spans = []
+    for secret in secrets:
+        start = text.find(secret)
+        while start != -1:
+            spans.append((start, start + len(secret)))
+            start = text.find(secret, start + 1)
+    if not spans:
+        return text
+    spans.sort()
+    merged = [list(spans[0])]
+    for a, b in spans[1:]:
+        if a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    out, pos = [], 0
+    for a, b in merged:
+        out.append(text[pos:a])
+        out.append("***")
+        pos = b
+    out.append(text[pos:])
+    return "".join(out)
+
+
+class MaskedLog:
+    """Line-buffered writer for runner.log: stdout, stderr and platform diagnostics are masked
+    (credential values and redact()) BEFORE they reach the persistent file."""
+
+    def __init__(self, fh, secrets):
+        self.fh, self.secrets, self.pending = fh, list(secrets), ""
+
+    def write(self, text):
+        self.pending += text
+        if "\n" in self.pending:
+            done, self.pending = self.pending.rsplit("\n", 1)
+            self.fh.write(redact(mask_values(done + "\n", self.secrets)))
+            self.fh.flush()
+        return len(text)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        if self.pending:
+            self.fh.write(redact(mask_values(self.pending, self.secrets)))
+            self.pending = ""
+        self.fh.flush()
 
 
 def _update_stage(run: dict):
@@ -525,14 +645,15 @@ def _update_stage(run: dict):
     return found[-1] if found else None
 
 
-def _read_run(root: Path, task: str, db_id: str, run_id: str):
+def _read_runs(root: Path, task: str, db_id: str) -> list:
     path = journal_path(root, task, db_id)
     if not path.is_file():
-        return None
-    for run in json.loads(path.read_text(encoding="utf-8-sig")).get("runs", []):
-        if run.get("run_id") == run_id and run.get("db") == db_id:
-            return run
-    return None
+        return []
+    return [r for r in json.loads(path.read_text(encoding="utf-8-sig")).get("runs", []) if r.get("db") == db_id]
+
+
+def _read_run(root: Path, task: str, db_id: str, run_id: str):
+    return next((r for r in _read_runs(root, task, db_id) if r.get("run_id") == run_id), None)
 
 
 def _claim(run_dir: Path, by: str) -> bool:
@@ -549,6 +670,8 @@ def _claim(run_dir: Path, by: str) -> bool:
 
 
 def _runner_alive(run_dir: Path) -> bool:
+    if not (run_dir / "runner.alive").exists():
+        return False  # no runner ever took the liveness lock (probing creates nothing)
     try:
         with FileLock(run_dir / "runner.alive", 0):
             return False
@@ -556,10 +679,17 @@ def _runner_alive(run_dir: Path) -> bool:
         return True
 
 
-def update_state(root: Path, task: str, db_id: str, run_id: str, poison_after_deadline: bool = True):
+def _deadline_passed(stage: dict) -> bool:
+    from datetime import datetime, timezone
+    due = stage.get("launch_deadline", "")
+    return bool(due) and datetime.now(timezone.utc) > datetime.fromisoformat(due)
+
+
+def update_state(root: Path, task: str, db_id: str, run_id: str):
     """(state, run, stage). state: succeeded | failed | unknown | not_launched | running | starting
-    | absent. Never starts anything. After the launch deadline an unclaimed request is poisoned so
-    that no late runner can start it (then it is a known non-launch)."""
+    | absent. Reads only: never starts, claims or poisons anything. A request past its launch
+    deadline (read under the journal mutex, where the launch fence decides) can never start."""
+    path = journal_path(root, task, db_id)
     for _attempt in range(2):
         run = _read_run(root, task, db_id, run_id)
         stage = _update_stage(run) if run else None
@@ -575,71 +705,86 @@ def update_state(root: Path, task: str, db_id: str, run_id: str, poison_after_de
         if outcome == "not_started" or not stage.get("runner_dir"):
             return ("not_launched" if outcome == "not_started" else "unknown"), run, stage
         run_dir = root / stage["runner_dir"]
-        claimed = (run_dir / "runner.claim").exists()
-        if outcome == "requested" and not claimed:
-            due = stage.get("launch_deadline", "")
-            from datetime import datetime, timezone
-            late = bool(due) and datetime.now(timezone.utc) > datetime.fromisoformat(due)
-            if not late:
-                return "starting", run, stage
-            if not poison_after_deadline:
-                return "starting", run, stage
-            _claim(run_dir, "status: launch deadline passed")
-            claimed = True
         if _runner_alive(run_dir):
             return ("starting" if outcome == "requested" else "running"), run, stage
-        # the runner is gone: re-read once — it may have recorded its result just before exiting
-        again = _read_run(root, task, db_id, run_id)
-        again_stage = _update_stage(again) if again else None
-        if again_stage and again_stage.get("outcome") != outcome:
-            continue
         if outcome == "requested":
-            return "not_launched", run, stage   # the fence never passed: the platform did not start
-        return "unknown", run, stage            # started, runner gone without a recorded result
+            claimed = (run_dir / "runner.claim").exists()
+            with journal_mutex(path):   # the fence decides under this mutex: same view
+                again = _update_stage(_read_run(root, task, db_id, run_id) or {})
+                if again and again.get("outcome") != outcome:
+                    continue
+                if claimed or _deadline_passed(again or stage):
+                    return "not_launched", run, stage  # claim used by a dead runner, or too late to pass the fence
+            return "starting", run, stage
+        # started, runner gone: re-read once — it may have recorded its result just before exiting
+        again = _update_stage(_read_run(root, task, db_id, run_id) or {})
+        if again and again.get("outcome") != outcome:
+            continue
+        return "unknown", run, stage
     return "unknown", run, stage
 
 
-def quiesce_update_runners(root: Path, pending) -> str:
-    """Before an operator closes runs (--resolve-unknown-outcome / --confirm-applied): poison every
-    unclaimed update request and refuse while a runner of a pending run is alive. '' when quiet."""
-    for j, run, _why in pending:
-        if j is None:
-            continue
-        stage = _update_stage(run)
-        if not stage or not stage.get("runner_dir") or stage.get("outcome") not in ("requested", "started"):
-            continue
-        run_dir = root / stage["runner_dir"]
-        _claim(run_dir, "operator resolution: no runner may start this request any more")
-        if _runner_alive(run_dir):
-            return (f"обновление БД прогона {run.get('run_id')} ещё выполняет фоновый исполнитель — дождитесь "
-                    f"итога: safe_apply.py --task {run.get('task')} --db {run.get('db')} --apply-status")
+def update_blocker(root: Path, task: str, db_id: str, run: dict, launchable_blocks: bool) -> str:
+    """Read-only (before any operator attestation): a reason this pending run cannot be closed
+    now, or ''. Blocks while its runner lives; with launchable_blocks also while the request can
+    still be started (no poisoning allowed — e.g. --confirm-applied without attestation)."""
+    stage = _update_stage(run)
+    if not stage or not stage.get("runner_dir") or stage.get("outcome") not in ("requested", "started"):
+        return ""
+    state, _run, _stage = update_state(root, run.get("task") or task, db_id, run.get("run_id"))
+    if state == "running" or (state == "starting" and (launchable_blocks or _runner_alive(root / stage["runner_dir"]))):
+        return (f"обновление БД прогона {run.get('run_id')} ещё выполняет или может запустить фоновый исполнитель "
+                f"— дождитесь итога: safe_apply.py --task {run.get('task')} --db {db_id} --apply-status")
     return ""
 
 
-def request_update(journal, root: Path, task: str, db: dict, plan_files: list) -> dict:
-    """Journal the update request (before any runner exists). Returns the stage."""
+class UpdateRunnerBusy(RuntimeError):
+    pass
+
+
+def retire_update_request(root: Path, run: dict) -> None:
+    """Called by ApplyJournal.resolve under the journal mutex, AFTER the operator attestation:
+    poison the request (no runner may start it any more) and refuse while a runner lives."""
+    stage = _update_stage(run)
+    if not stage or not stage.get("runner_dir") or stage.get("outcome") not in ("requested", "started"):
+        return
+    run_dir = root / stage["runner_dir"]
+    if _runner_alive(run_dir):
+        raise UpdateRunnerBusy(f"прогон {run.get('run_id')}: фоновый исполнитель обновления жив")
+    _claim(run_dir, "operator resolution (attested): no runner may start this request any more")
+    if _runner_alive(run_dir):  # a runner took its liveness lock in between: it can no longer claim
+        raise UpdateRunnerBusy(f"прогон {run.get('run_id')}: фоновый исполнитель обновления жив")
+
+
+def request_update(journal, root: Path, task: str, db: dict, plan_files: list):
+    """Journal the update request (before any runner exists). Returns (stage, launch token):
+    only the hash of the token is stored; the token goes to the runner this call starts."""
     import uuid
+    import secrets as _secrets
     from datetime import datetime, timezone, timedelta
     run_id = journal.run["run_id"]
     run_dir = update_run_dir(root, task, run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
+    token = _secrets.token_hex(32)
     stage = {"name": "db-update", "outcome": "requested", "requested_at": _utc_now(),
              "request_id": uuid.uuid4().hex, "timeout_seconds": update_timeout_seconds(db),
              "launch_deadline": (datetime.now(timezone.utc) + timedelta(seconds=UPDATE_LAUNCH_GRACE_SECONDS)).isoformat(),
              "runner_dir": str(run_dir.relative_to(root)).replace("\\", "/"),
-             "plan_files": list(plan_files), "profile_digest": update_profile_digest(db)}
+             "plan_files": list(plan_files), "admission_digest": admission_digest(root, db["id"]),
+             "token_sha256": _sha256_text(token)}
     journal.run["stages"].append(stage)
     journal.stage = stage
     journal._save()
-    return stage
+    return stage, token
 
 
-def _spawn_update_runner(root: Path, task: str, db_id: str, run_id: str) -> None:
-    """Detach the update runner from the agent shell (as safe_repository._start_background)."""
+def _spawn_update_runner(root: Path, task: str, db_id: str, run_id: str, token: str) -> None:
+    """Detach the update runner from the agent shell (as safe_repository._start_background).
+    The launch token travels in the child's environment, never in its command line."""
     cmd = [sys.executable, str(Path(__file__).resolve()), "--task", task, "--db", db_id,
            "--project-root", str(root), "--run-update-job", run_id]
     kwargs = dict(cwd=str(root), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL, close_fds=True)
+                  stderr=subprocess.DEVNULL, close_fds=True, env=dict(os.environ, **{RUNNER_TOKEN_ENV: token}))
     if os.name == "nt":
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         try:
@@ -654,13 +799,19 @@ def _spawn_update_runner(root: Path, task: str, db_id: str, run_id: str) -> None
 _DETACHED = []
 
 
-def run_update_job(root: Path, task: str, db_id: str, run_id: str) -> int:
+def run_update_job(root: Path, task: str, db_id: str, run_id: str, token: str) -> int:
     """The detached runner: launches the requested UpdateDBCfg at most once and records its
-    outcome into its own run. Exit: 0 succeeded, 1 not succeeded/refused."""
+    outcome into its own run. Only the process started by the requesting apply knows the token;
+    a call without it is refused before the claim (the claim stays for the real runner)."""
     root = Path(root).resolve()
     run_dir = update_run_dir(root, task, run_id)
     if not run_dir.is_dir():
         print(f"update runner: no request directory for run {run_id}", file=sys.stderr)
+        return 1
+    run = _read_run(root, task, db_id, run_id)
+    stage = _update_stage(run) if run else None
+    if not stage or not token or _sha256_text(token) != stage.get("token_sha256"):
+        print("update runner: no valid launch token for this request — refused (internal command)", file=sys.stderr)
         return 1
     try:
         alive = FileLock(run_dir / "runner.alive", 0).__enter__()  # held until this process ends
@@ -713,13 +864,13 @@ def _run_update_claimed(root: Path, task: str, db_id: str, run_id: str, run_dir:
         elif datetime.now(timezone.utc) > datetime.fromisoformat(stage["launch_deadline"]):
             reason = "launch deadline passed"
         else:
-            db = load_db_config(db_id, root)
+            # the facts that admitted this apply, re-checked now: the update starts only if they hold
+            reason = admission_problem(root, task, db_id, run, stage)
+            db = {} if reason else load_db_config(db_id, root)
             try:
-                if not db or db.get("configSrc") is None:
+                if not reason and (not db or db.get("configSrc") is None):
                     reason = "database profile unavailable"
-                elif update_profile_digest(db) != stage.get("profile_digest"):
-                    reason = "database profile changed after the request"
-                elif update_timeout_seconds(db) != stage.get("timeout_seconds"):
+                elif not reason and update_timeout_seconds(db) != stage.get("timeout_seconds"):
                     reason = "update limit changed after the request"
             except ValueError as exc:
                 reason = str(exc)
@@ -783,7 +934,9 @@ def _finalize_update(root: Path, task: str, db_id: str, run_id: str, request_id:
 
 def settle_update(root: Path, task: str, db_id: str, db: dict, run: dict, stage: dict) -> int:
     """After a confirmed UpdateDBCfg: the checks of the in-shell apply, then apply.json (repository
-    profiles). Idempotent: a record of this run is not written twice."""
+    profiles). Only for the CURRENT run of the task on the database, decided again under the
+    journal mutex right before the write (an older success never overwrites a newer record).
+    Idempotent: a record of this run is not written twice."""
     moved = run.get("sources_changed_during_apply")
     if moved:
         print(f"ERROR: во время apply изменились {', '.join(moved)}: загружена может быть любая версия. "
@@ -797,6 +950,18 @@ def settle_update(root: Path, task: str, db_id: str, db: dict, run: dict, stage:
     plan = stage.get("plan_files") or scope.get("files", [])
     existing = receipt_root(root, task) / "apply.json"
     with journal_mutex(journal_path(root, task, db_id)):
+        runs = _read_runs(root, task, db_id)
+        current = runs[-1] if runs else None
+        if not current or current.get("run_id") != run.get("run_id"):
+            print(f"ERROR: evidence для прогона {run.get('run_id')} не записано: актуальный прогон задачи — "
+                  f"{current.get('run_id') if current else '?'}; его состояние — --apply-status", file=sys.stderr)
+            return 1
+        fresh = _update_stage(current)
+        if not fresh or fresh.get("request_id") != stage.get("request_id") or fresh.get("outcome") != "succeeded" \
+                or current.get("resolution") or current.get("sources_changed_during_apply"):
+            print(f"ERROR: evidence для прогона {run.get('run_id')} не записано: состояние обновления изменилось",
+                  file=sys.stderr)
+            return 1
         try:
             if existing.is_file() and json.loads(existing.read_text(encoding="utf-8-sig")).get("run_id") == run.get("run_id"):
                 return 0
@@ -853,22 +1018,73 @@ def wait_update(root: Path, task: str, db_id: str, run_id: str, seconds: float):
         time.sleep(0.5)
 
 
+def apply_lock_path(root: Path, db_id: str) -> Path:
+    import hashlib
+    return root / "logs" / "apply-locks" / (hashlib.sha256(db_id.encode("utf-8")).hexdigest()[:16] + ".lock")
+
+
+def _apply_in_progress(root: Path, db_id: str) -> bool:
+    """Is a safe_apply holding the database apply lock right now? (probe; creates nothing)"""
+    lock = apply_lock_path(root, db_id)
+    if not lock.exists():
+        return False
+    try:
+        with FileLock(lock, 0):
+            return False
+    except Busy:
+        return True
+
+
+def run_phase_state(root: Path, db_id: str, run: dict):
+    """State of a run that has not reached the update stage (its load runs in the shell)."""
+    stages = run.get("stages", [])
+    load = next((st for st in reversed(stages) if st.get("name") == "db-load-xml"), None)
+    if _apply_in_progress(root, db_id) and not run.get("resolution"):
+        return "running", load
+    if load is None:
+        return "not_launched", None
+    outcome = load.get("outcome")
+    if outcome in ("started", "unknown"):
+        return "unknown", load
+    if outcome == "succeeded":
+        return "not_launched", load    # loaded, the update was never requested
+    if outcome == "failed_before_launch":
+        return "not_launched", load
+    return "failed", load
+
+
 def apply_status(root: Path, task: str, db_id: str, db: dict, wait_seconds: int) -> int:
-    """--apply-status: the state of the latest update of this task on this database. Starts
-    nothing; after a confirmed update writes apply.json (same checks as the in-shell apply)."""
-    path = journal_path(root, task, db_id)
-    runs = json.loads(path.read_text(encoding="utf-8-sig")).get("runs", []) if path.is_file() else []
-    runs = [r for r in runs if r.get("db") == db_id and _update_stage(r)]
+    """--apply-status: the state of the CURRENT (latest) run of this task on this database —
+    also while that run has not reached the update. Starts, claims and poisons nothing; after a
+    confirmed update of the current run writes apply.json (same checks as the in-shell apply)."""
+    runs = _read_runs(root, task, db_id)
     if not runs:
-        print(f"=== safe_apply: по задаче {task} и базе '{db_id}' обновление БД не запрашивалось ===")
+        print(f"=== safe_apply: по задаче {task} и базе '{db_id}' прогонов apply нет ===")
         return 2
-    run_id = runs[-1]["run_id"]
+    run = runs[-1]
+    run_id = run["run_id"]
+    if not _update_stage(run):
+        state, load = run_phase_state(root, db_id, run)
+        print(json.dumps({"run_id": run_id, "state": state, "phase": "load",
+                          "load_outcome": load.get("outcome") if load else None}, ensure_ascii=False))
+        if run.get("resolution"):
+            print(f"=== safe_apply: прогон {run_id} закрыт оператором; обновление не запускалось ===")
+            return UNRESOLVED_EXIT
+        if state == "running":
+            print(f"=== safe_apply: прогон {run_id} ещё выполняется (загрузка или подготовка обновления) ===")
+            return UPDATE_RUNNING_EXIT
+        if state == "failed":
+            print(f"=== safe_apply: загрузка прогона {run_id} завершилась с ошибкой ({load.get('outcome')}) ===")
+            return 1
+        print(f"=== safe_apply: прогон {run_id}: обновление БД не запускалось, исход загрузки — "
+              f"{load.get('outcome') if load else 'нет'}; см. журнал и шаги восстановления ===")
+        return UNRESOLVED_EXIT
     state, run, stage = wait_update(root, task, db_id, run_id, min(max(wait_seconds, 0), STATUS_WAIT_LIMIT_SECONDS))
     if run.get("resolution"):
         print(f"=== safe_apply: прогон {run_id} закрыт оператором ({run['resolution'].get('method') or run['resolution'].get('reason')}); "
               f"обновление: {stage.get('outcome')} ===")
         return 0 if state == "succeeded" else UNRESOLVED_EXIT
-    print(json.dumps({"run_id": run_id, "state": state, "outcome": stage.get("outcome"),
+    print(json.dumps({"run_id": run_id, "state": state, "phase": "update", "outcome": stage.get("outcome"),
                       "requested_at": stage.get("requested_at"), "started_at": stage.get("started_at"),
                       "finished_at": stage.get("finished_at"), "exit": stage.get("exit"),
                       "signal": stage.get("signal"), "timeout_seconds": stage.get("timeout_seconds")},
@@ -1503,6 +1719,13 @@ def _main(held: list) -> int:
         print("ERROR: --apply-status / --run-update-job не сочетаются с другими режимами", file=sys.stderr)
         return 2
     if args.run_update_job:
+        # internal: only the process started by the requesting apply has the launch token (in its
+        # environment, never in argv); without it nothing is read, claimed or written
+        token = os.environ.pop(RUNNER_TOKEN_ENV, "")
+        if not token:
+            print("ERROR: --run-update-job — внутренняя команда фонового исполнителя; состояние прогона: "
+                  "--apply-status", file=sys.stderr)
+            return 2
         if not validate_task_id_simple(task) or not re.fullmatch(r"[0-9a-f]{12}", args.run_update_job):
             print("ERROR: --run-update-job: неверные task/run", file=sys.stderr)
             return 2
@@ -1511,9 +1734,14 @@ def _main(held: list) -> int:
         if not run_dir.is_dir():
             print("ERROR: --run-update-job: нет запроса обновления для этого прогона", file=sys.stderr)
             return 2
-        with open(run_dir / "runner.log", "a", encoding="utf-8") as log:
+        secrets = credential_values(load_db_config(db_id, root) or {})
+        with open(run_dir / "runner.log", "a", encoding="utf-8") as fh:
+            log = MaskedLog(fh, secrets)  # masked before anything reaches the persistent file
             sys.stdout = sys.stderr = log  # detached: no console; output stays next to the request
-            return run_update_job(root, task, db_id, args.run_update_job)
+            try:
+                return run_update_job(root, task, db_id, args.run_update_job, token)
+            finally:
+                log.close()
 
     # 1. Найти базу и configSrc
     project_root_path = Path(project_root).resolve() if project_root else ROOT
@@ -1544,7 +1772,7 @@ def _main(held: list) -> int:
     global STAGE_TIMEOUT_SECONDS, SKILL_CWD, STAGE_MARKER
     # one apply per database at a time: held until this process exits (kernel lock)
     import hashlib
-    lock_path = project_root_path / "logs" / "apply-locks" / (hashlib.sha256(db_id.encode("utf-8")).hexdigest()[:16] + ".lock")
+    lock_path = apply_lock_path(project_root_path, db_id)
     lock = FileLock(lock_path, 0)
     try:
         lock.__enter__()
@@ -1559,6 +1787,7 @@ def _main(held: list) -> int:
     try:
         STAGE_TIMEOUT_SECONDS = stage_timeout_seconds(db)
         stage_limit = STAGE_TIMEOUT_SECONDS
+        update_timeout_seconds(db)  # before guard, lock-refresh and load: a bad limit starts nothing
         journal = ApplyJournal(project_root_path, task, db_id)
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -1577,13 +1806,15 @@ def _main(held: list) -> int:
             return OPERATOR_EXIT
     # under the database lock: every task's journal of this workspace counts
     pending = unresolved_for_database(project_root_path, db_id)
-    if pending and (args.confirm_applied or args.resolve_unknown_outcome) and not args.dry_run:
-        # no runner may start (claims poisoned) and none may still run while a run is being closed
-        busy = quiesce_update_runners(project_root_path, pending)
-        if busy:
-            print(f"ERROR: {busy}. Закрытие прогона не записано.", file=sys.stderr)
-            return UPDATE_RUNNING_EXIT
-        pending = unresolved_for_database(project_root_path, db_id)  # a runner may have just recorded
+    if pending and (args.confirm_applied or args.resolve_unknown_outcome):
+        # read-only before any attestation: a living runner blocks closing the run. Poisoning an
+        # unclaimed request happens only inside ApplyJournal.resolve (after the attestation);
+        # --confirm-applied never poisons, so it also waits while the request can still start.
+        for j, run, _why in pending:
+            busy = update_blocker(project_root_path, task, db_id, run, launchable_blocks=bool(args.confirm_applied)) if j else ""
+            if busy:
+                print(f"ERROR: {busy}. Закрытие прогона не записано.", file=sys.stderr)
+                return UPDATE_RUNNING_EXIT
     if args.confirm_applied:
         return confirm_applied(project_root_path, task, db_id, db, config_src, journal, pending, args, stage_budget)
     if pending and not args.resolve_unknown_outcome:
@@ -1613,7 +1844,11 @@ def _main(held: list) -> int:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return OPERATOR_EXIT
             for journal_with_pending in {id(j): j for j, _r, _w in pending}.values():
-                journal_with_pending.resolve(args.resolve_unknown_outcome.strip(), by_task=task, operator=operator)
+                try:
+                    journal_with_pending.resolve(args.resolve_unknown_outcome.strip(), by_task=task, operator=operator)
+                except UpdateRunnerBusy as exc:
+                    print(f"ERROR: {exc} — закрытие прогона не записано; состояние: --apply-status", file=sys.stderr)
+                    return UPDATE_RUNNING_EXIT
                 release_resolved_snapshots(journal_with_pending)
             journal = ApplyJournal(project_root_path, task, db_id)  # re-read: resolutions were written
     if not args.dry_run:
@@ -1753,7 +1988,7 @@ def _main(held: list) -> int:
               "сверки (--resolve-unknown-outcome) ===")
         return BUDGET_EXIT
     try:
-        stage = request_update(journal, project_root_path, task, db, plan_files)
+        stage, token = request_update(journal, project_root_path, task, db, plan_files)
     except (OSError, ValueError) as exc:
         print(f"ERROR: запрос обновления не записан: {redact(str(exc))}; обновление БД не запускалось", file=sys.stderr)
         return UNRESOLVED_EXIT
@@ -1761,7 +1996,7 @@ def _main(held: list) -> int:
     print(f"\n=== safe_apply: этап 'db-update' ПЕРЕДАН фоновому исполнителю (run {run_id}, лимит обновления "
           f"{stage['timeout_seconds']} с) — до записи итога исход неизвестен ===", flush=True)
     try:
-        _spawn_update_runner(project_root_path, task, db_id, run_id)
+        _spawn_update_runner(project_root_path, task, db_id, run_id, token)
     except OSError as exc:
         # no runner exists: poison the claim so none can start later, then record the known non-launch
         _claim(project_root_path / stage["runner_dir"], "apply: runner could not be started")

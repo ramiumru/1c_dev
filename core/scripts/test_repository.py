@@ -27,7 +27,7 @@ class RepositoryTests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
         self.db = {'id': 'test', 'type': 'file', 'path': str(self.root / 'fake-db'),
-                   'environment': 'test', 'allow_apply': True, 'configSrc': 'projects/pet/src',
+                   'environment': 'test', 'allow_apply': True, 'password_mode': 'none', 'configSrc': 'projects/pet/src',
                    'repository': {'enabled': True, 'path': 'tcp://fake.invalid/dev', 'environment': 'dev',
                                   'allow_write': True, 'binding_confirmed': True,
                                   'username_env': 'TEST_REPO_LOGIN', 'password_env': 'TEST_REPO_PASSWORD'}}
@@ -909,7 +909,7 @@ class PowerShellRepositoryTests(unittest.TestCase):
         import review_fingerprint  # guard is a fixture here; safe_apply still checks the reviewed snapshot
         review = self.root / 'pilot-control' / self.task / 'review.md'
         review.parent.mkdir(parents=True, exist_ok=True)
-        review.write_text('```yaml\ncontent_hash: ' + review_fingerprint.compute(self.root, [plan_file]) + '\n```\n',
+        review.write_text('```yaml\nverdict: approved\ncontent_hash: ' + review_fingerprint.compute(self.root, [plan_file]) + '\n```\n',
                           encoding='utf-8')
 
     def _prepare(self, mode='ok'):

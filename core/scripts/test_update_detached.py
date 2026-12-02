@@ -32,6 +32,19 @@ def _fixture(name):
 
 SCRIPTS = Path(__file__).resolve().parent
 
+IBCMD = r'''
+import os, sys, pathlib
+args = sys.argv[1:]
+pathlib.Path(os.environ['FAKE_V8_CAPTURE']).open('a', encoding='utf-8').write(repr(args) + '\n')
+creds = [os.environ.get('DEMO_DB_PASSWORD', ''), 'fixture-user']
+print('credentials: ' + ' | '.join(creds) + ' joined: ' + ''.join(creds))
+print('argv: ' + ' '.join(args))
+sys.stderr.write('stderr ibcmd: ' + ' '.join(creds) + '\n')
+if 'apply' in args:
+    pathlib.Path(os.environ['FAKE_V8_CAPTURE'] + '.done').open('a', encoding='utf-8').write('update\n')
+sys.exit(0)
+'''
+
 DRIVER = r'''
 import sys
 sys.path.insert(0, {scripts!r})
@@ -240,71 +253,189 @@ class DetachedUpdateTests(unittest.TestCase):
         self.assertNotIn('resolution', self.journal()['runs'][-1])
         code, output = self.apply(extra=('--confirm-applied',))
         self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
-        self.assertIn('ещё выполняет фоновый исполнитель', output)
+        self.assertIn('ещё выполняет или может запустить фоновый исполнитель', output)
         self.assertNotIn('resolution', self.journal()['runs'][-1])
-        # a second runner for the same request
-        runner = subprocess.run([sys.executable, str(SCRIPTS / 'safe_apply.py'), '--task', 'TASK-DEMO', '--db',
-                                 'demo-test', '--project-root', str(self.root), '--run-update-job', run_id],
-                                capture_output=True, text=True, timeout=60)
-        self.assertEqual(runner.returncode, 1)
-        log = (self.root / self.update_stage()['runner_dir'] / 'runner.log').read_text(encoding='utf-8')
-        self.assertIn('another runner of this request is alive', log)
+        # the runner command is internal: without the launch token nothing is read, claimed or written
+        run_dir = self.root / self.update_stage()['runner_dir']
+        claim = (run_dir / 'runner.claim').read_text(encoding='utf-8')
+        log_before = (run_dir / 'runner.log').read_text(encoding='utf-8')
+        base_env = {k: v for k, v in os.environ.items() if k != safe_apply.RUNNER_TOKEN_ENV}
+        cmd = [sys.executable, str(SCRIPTS / 'safe_apply.py'), '--task', 'TASK-DEMO', '--db', 'demo-test',
+               '--project-root', str(self.root), '--run-update-job', run_id]
+        no_token = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=base_env)
+        self.assertEqual(no_token.returncode, 2)
+        self.assertIn('внутренняя команда', no_token.stderr)
+        self.assertEqual((run_dir / 'runner.log').read_text(encoding='utf-8'), log_before)  # nothing written
+        wrong = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                               env=dict(base_env, **{safe_apply.RUNNER_TOKEN_ENV: 'f' * 64}))
+        self.assertEqual(wrong.returncode, 1)
+        self.assertEqual((run_dir / 'runner.claim').read_text(encoding='utf-8'), claim)
+        self.assertIn('no valid launch token', (run_dir / 'runner.log').read_text(encoding='utf-8')[len(log_before):])
         self.wait_for(lambda: 'update' in self.done(), what='platform finished')
         self.assertEqual(self.status(wait=30)[0], 0)
-        runner = subprocess.run([sys.executable, str(SCRIPTS / 'safe_apply.py'), '--task', 'TASK-DEMO', '--db',
-                                 'demo-test', '--project-root', str(self.root), '--run-update-job', run_id],
-                                capture_output=True, text=True, timeout=60)
-        self.assertEqual(runner.returncode, 1)
-        log = (self.root / self.update_stage()['runner_dir'] / 'runner.log').read_text(encoding='utf-8')
-        self.assertIn('request already claimed', log)
         self.assertEqual(self.platform_updates(), 1)
         self.assertEqual(sum('/LoadConfigFromFiles' in c for c in self.stages()), loads)
 
+    def test_runner_with_the_token_still_launches_only_once(self):
+        stage = self._requested_only()
+        run_id, token = self.journal()['runs'][-1]['run_id'], self.tokens[-1]
+        import threading
+        results = []
+        with patch.dict(os.environ, {'FAKE_V8_UPDATE_SLEEP': '3'}):
+            first = threading.Thread(target=lambda: results.append(
+                safe_apply.run_update_job(self.root, 'TASK-DEMO', 'demo-test', run_id, token)))
+            first.start()
+            self.wait_for(lambda: (self.update_stage() or {}).get('outcome') == 'started', what='first runner')
+            out = io.StringIO()
+            with redirect_stderr(out):
+                second = safe_apply.run_update_job(self.root, 'TASK-DEMO', 'demo-test', run_id, token)
+            self.assertEqual(second, 1)
+            self.assertIn('another runner of this request is alive', out.getvalue())
+            first.join(60)
+        self.assertEqual(results, [0])
+        with redirect_stderr(io.StringIO()) as out:
+            self.assertEqual(safe_apply.run_update_job(self.root, 'TASK-DEMO', 'demo-test', run_id, token), 1)
+        self.assertIn('request already claimed', out.getvalue())
+        self.assertEqual(self.platform_updates(), 1)
+        self.assertEqual(self.update_stage()['outcome'], 'succeeded')
+
     # --- boundaries of the hand-over --------------------------------------------------------
-    def _requested_only(self):
-        """A load succeeded and the update was requested, but no runner was started."""
-        self._repo_profile()
-        with patch.object(safe_apply, '_spawn_update_runner', return_value=None), \
+    def _requested_only(self, repo=True):
+        """A load succeeded and the update was requested, but no runner was started (its token kept)."""
+        if repo:
+            self._repo_profile()
+        self.tokens = []
+        with patch.object(safe_apply, '_spawn_update_runner',
+                          side_effect=lambda r, t, d, run_id, token: self.tokens.append(token)), \
              patch.object(safe_apply, 'wait_update',
                           side_effect=lambda r, t, d, run_id, s: safe_apply.update_state(r, t, d, run_id)):
             code, output = self.apply()
         self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
-        self.assertIn('"state"', self.status()[1])
-        return self.update_stage()
+        stage = self.update_stage()
+        self.assertEqual(stage['outcome'], 'requested')
+        self.assertNotIn(self.tokens[-1], self.journal_file().read_text(encoding='utf-8'))  # only its hash
+        return stage
+
+    def launch_late(self):
+        run_id = self.journal()['runs'][-1]['run_id']
+        with redirect_stderr(io.StringIO()) as out:
+            code = safe_apply.run_update_job(self.root, 'TASK-DEMO', 'demo-test', run_id, self.tokens[-1])
+        return code, out.getvalue()
+
+    def save_profile(self):
+        (self.root / '.v8-project.json').write_text(json.dumps({'databases': [self.db]}), encoding='utf-8')
 
     def test_unclaimed_request_after_deadline_never_starts(self):
-        stage = self._requested_only()
-        self.assertEqual(stage['outcome'], 'requested')
+        self._requested_only()
         data = self.journal()
         data['runs'][-1]['stages'][-1]['launch_deadline'] = '2000-01-01T00:00:00+00:00'
         self.journal_file().write_text(json.dumps(data), encoding='utf-8')
+        run_dir = self.root / self.update_stage()['runner_dir']
         code, output = self.status()
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
         self.assertIn('"state": "not_launched"', output)
-        # a late runner finds the poisoned claim and starts nothing
-        self.assertEqual(safe_apply.run_update_job(self.root, 'TASK-DEMO', 'demo-test', data['runs'][-1]['run_id']), 1)
+        self.assertFalse((run_dir / 'runner.claim').exists())           # status claims/poisons nothing
+        code, output = self.launch_late()                               # the fence refuses: too late
+        self.assertEqual(code, 1, output)
+        self.assertIn('launch deadline passed', self.update_stage()['reason'])
         self.assertEqual(self.platform_updates(), 0)
 
     def test_runner_refuses_when_profile_changed_after_request(self):
-        stage = self._requested_only()
+        self._requested_only()
         self.db['username'] = 'another-user'
-        (self.root / '.v8-project.json').write_text(json.dumps({'databases': [self.db]}), encoding='utf-8')
-        run_id = self.journal()['runs'][-1]['run_id']
-        self.assertEqual(safe_apply.run_update_job(self.root, 'TASK-DEMO', 'demo-test', run_id), 1)
+        self.save_profile()
+        self.assertEqual(self.launch_late()[0], 1)
         stage = self.update_stage()
         self.assertEqual(stage['outcome'], 'not_started')
-        self.assertIn('profile changed', stage['reason'])
+        self.assertIn('профиль базы изменился', stage['reason'])
         self.assertEqual(self.platform_updates(), 0)
 
-    def test_operator_resolution_poisons_an_unstarted_request(self):
-        stage = self._requested_only()
+    def test_runner_refuses_when_environment_became_production(self):
+        self._requested_only()
+        self.db['environment'] = 'production'
+        self.save_profile()
+        self.assertEqual(self.launch_late()[0], 1)
+        stage = self.update_stage()
+        self.assertEqual(stage['outcome'], 'not_started')
+        self.assertIn('production', stage['reason'])
+        self.assertEqual(self.platform_updates(), 0)
+        self.assertIsNone(self.apply_json())
+
+    def test_runner_refuses_when_allow_apply_revoked(self):
+        self.db.update(type='server', server='fixture-server', ref='fixture_ib', allow_apply=True)
+        self.db.pop('path', None)
+        self.save_profile()
+        self._requested_only(repo=False)
+        self.db['allow_apply'] = False
+        self.save_profile()
+        self.assertEqual(self.launch_late()[0], 1)
+        stage = self.update_stage()
+        self.assertEqual(stage['outcome'], 'not_started')
+        self.assertIn('allow_apply', stage['reason'])
+        self.assertEqual(self.platform_updates(), 0)
+
+    def test_runner_refuses_when_review_no_longer_matches(self):
+        self._requested_only()
+        review = self.root / 'pilot-control/TASK-DEMO/review.md'
+        review.write_text(review.read_text(encoding='utf-8').replace('approved', 'changes_requested'), encoding='utf-8')
+        self.assertEqual(self.launch_late()[0], 1)
+        self.assertIn('review', self.update_stage()['reason'])
+        self.assertEqual(self.platform_updates(), 0)
+
+    def test_failed_attestation_leaves_request_and_claim_untouched(self):
+        self._requested_only()
+        run_dir = self.root / self.update_stage()['runner_dir']
+        before = self.journal_file().read_bytes()
+        for reason in ('введён неверный код', 'нет интерактивного терминала', 'оператор отклонил действие'):
+            out, err = io.StringIO(), io.StringIO()
+            argv = ['safe_apply.py', '--task', 'TASK-DEMO', '--db', 'demo-test', '--project-root', str(self.root),
+                    '--resolve-unknown-outcome', 'checked: no 1cv8, update never started']
+            with patch.object(sys, 'argv', argv), patch.object(safe_apply, 'run_guard', return_value=0), \
+                 patch.object(safe_apply.operator_confirm, 'require',
+                              side_effect=safe_apply.operator_confirm.NotConfirmed(reason)), \
+                 redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(safe_apply.main(), safe_apply.OPERATOR_EXIT)
+            self.assertEqual(self.journal_file().read_bytes(), before, reason)
+            self.assertFalse((run_dir / 'runner.claim').exists(), reason)
+            self.assertFalse((run_dir / 'runner.alive').exists(), reason)
+        # the request is still launchable by its own runner
+        self.assertEqual(self.launch_late()[0], 0)
+        self.assertEqual(self.update_stage()['outcome'], 'succeeded')
+
+    def test_attested_resolution_retires_the_request_then_runner_refuses(self):
+        self._requested_only()
         run_id = self.journal()['runs'][-1]['run_id']
         code, output = self.apply(extra=('--resolve-unknown-outcome', 'checked: update never started'))
         self.assertEqual(code, 0, output)                               # the new run of the task
-        self.assertIn('resolution', self.journal()['runs'][0])
-        self.assertEqual(safe_apply.run_update_job(self.root, 'TASK-DEMO', 'demo-test', run_id), 1)
+        old = self.journal()['runs'][0]
+        self.assertEqual(old['run_id'], run_id)
+        self.assertIn('resolution', old)
+        claim = json.loads((self.root / old['stages'][-1]['runner_dir'] / 'runner.claim').read_text(encoding='utf-8'))
+        self.assertIn('operator resolution (attested)', claim['by'])
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(safe_apply.run_update_job(self.root, 'TASK-DEMO', 'demo-test', run_id, self.tokens[0]), 1)
         first = [s for s in self.journal()['runs'][0]['stages'] if s['name'] == 'db-update'][-1]
         self.assertEqual(first['outcome'], 'requested')                 # the old request never ran
+
+    def test_attested_resolution_rechecks_runner_under_the_lock(self):
+        """A runner that appears between the read-only check and the attested write still blocks."""
+        self._requested_only()
+        run_dir = self.root / self.update_stage()['runner_dir']
+        before = self.journal_file().read_bytes()
+        with safe_apply.FileLock(run_dir / 'runner.alive', 0), \
+             patch.object(safe_apply, 'update_blocker', return_value=''):
+            code, output = self.apply(extra=('--resolve-unknown-outcome', 'checked: racing with a runner'))
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertIn('фоновый исполнитель обновления жив', output)
+        self.assertEqual(self.journal_file().read_bytes(), before)
+
+    def test_confirm_applied_waits_while_the_request_can_still_start(self):
+        self._requested_only()
+        before = self.journal_file().read_bytes()
+        code, output = self.apply(extra=('--confirm-applied',))
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertEqual(self.journal_file().read_bytes(), before)
+        self.assertFalse((self.root / self.update_stage()['runner_dir'] / 'runner.claim').exists())
 
     def test_late_result_belongs_only_to_its_own_run(self):
         stage = self._requested_only()
@@ -346,12 +477,136 @@ class DetachedUpdateTests(unittest.TestCase):
     def test_status_without_request_and_option_limits(self):
         code, output = self.status()
         self.assertEqual(code, 2, output)
-        self.assertIn('не запрашивалось', output)
+        self.assertIn('прогонов apply нет', output)
         out = io.StringIO()
         argv = ['safe_apply.py', '--task', 'TASK-DEMO', '--db', 'demo-test', '--project-root', str(self.root),
                 '--apply-status', '--dry-run']
         with patch.object(sys, 'argv', argv), redirect_stdout(out), redirect_stderr(out):
             self.assertEqual(safe_apply.main(), 2)
+
+    # --- masking of the persistent runner.log ---------------------------------------------------
+    def assert_log_masked(self, values):
+        stage = self.update_stage()
+        log = (self.root / stage['runner_dir'] / 'runner.log').read_text(encoding='utf-8')
+        self.assertIn('credentials:', log)                               # the diagnostics stay
+        self.assertIn('stderr', log)
+        for value in values:
+            self.assertNotIn(value, log)
+        return log
+
+    def test_designer_out_and_stderr_masked_in_runner_log(self):
+        self._repo_profile()
+        code, output = self.apply(update='leak')
+        self.assertEqual(code, 0, output)
+        log = self.assert_log_masked([test_apply_batch.SECRET, test_apply_batch.REPO_SECRET,
+                                      test_apply_batch.REPO_USER, test_apply_batch.REPO_SECRET_SUFFIX])
+        self.assertIn('--- Log ---', log)                                # /Out reached the log, masked
+
+    def test_ibcmd_output_masked_with_overlapping_credentials(self):
+        fake = self.root / 'bin' / 'ibcmd'
+        fake.parent.mkdir(exist_ok=True)
+        fake.write_text('#!' + sys.executable + '\n' + IBCMD, encoding='utf-8')
+        fake.chmod(0o755)
+        self.db['v8path'] = str(fake)
+        self.save_profile()
+        password = 'fixture-user' + '-pw-77'                            # starts with the user name
+        with patch.dict(os.environ, {'DEMO_DB_PASSWORD': password}):
+            code, output = self.apply()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.update_stage()['signal'], 'platform-finished')
+        log = self.assert_log_masked([password, 'fixture-user', '-pw-77'])
+        self.assertIn('infobase config apply', log)
+
+    def test_mask_values_merges_overlapping_and_nested_spans(self):
+        text = 'a=SECRET12345 b=12345XY c=SECRET d=345'
+        masked = safe_apply.mask_values(text, ['SECRET12', '12345XY', 'SECRET', '345'])
+        for fragment in ('SECRET', '12345', 'XY', '345'):
+            self.assertNotIn(fragment, masked)
+        self.assertEqual(masked, 'a=*** b=*** c=*** d=***')
+
+    # --- status of the current run; evidence only for it ---------------------------------------
+    def test_status_reports_the_current_run_not_an_older_success(self):
+        self._repo_profile()
+        self.assertEqual(self.apply()[0], 0)
+        first = self.apply_json()
+        old_run = self.journal()['runs'][-1]['run_id']
+        code, output = self.apply(load='error')                         # a newer run fails in the load
+        self.assertNotEqual(code, 0, output)
+        code, output = self.status()
+        self.assertEqual(code, 1, output)
+        new_run = self.journal()['runs'][-1]['run_id']
+        self.assertNotEqual(new_run, old_run)
+        self.assertIn(f'"run_id": "{new_run}"', output)
+        self.assertIn('"phase": "load"', output)
+        self.assertEqual(self.apply_json(), first)                       # nothing rewritten
+
+    def test_status_of_a_newer_run_still_loading_is_running(self):
+        self._repo_profile()
+        self.assertEqual(self.apply()[0], 0)
+        data = self.journal()
+        data['runs'].append({'run_id': 'f' * 12, 'db': 'demo-test', 'task': 'TASK-DEMO',
+                             'stages': [{'name': 'db-load-xml', 'outcome': 'started'}]})
+        self.journal_file().write_text(json.dumps(data), encoding='utf-8')
+        with safe_apply.FileLock(safe_apply.apply_lock_path(self.root, 'demo-test'), 0):
+            code, output = self.status()
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertIn('"run_id": "ffffffffffff"', output)
+        code, output = self.status()                                     # the apply is gone: unknown
+        self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
+
+    def test_older_success_never_overwrites_a_newer_apply_json(self):
+        self._repo_profile()
+        self.assertEqual(self.apply()[0], 0)
+        old = self.journal()['runs'][-1]
+        self.assertEqual(self.apply()[0], 0)
+        newer = self.apply_json()
+        self.assertEqual(newer['run_id'], self.journal()['runs'][-1]['run_id'])
+        with redirect_stderr(io.StringIO()) as err:
+            code = safe_apply.settle_update(self.root, 'TASK-DEMO', 'demo-test', self.db_with_repo(), old,
+                                            [st for st in old['stages'] if st['name'] == 'db-update'][-1])
+        self.assertEqual(code, 1)
+        self.assertIn('актуальный прогон задачи', err.getvalue())
+        self.assertEqual(self.apply_json(), newer)
+
+    def db_with_repo(self):
+        return json.loads((self.root / '.v8-project.json').read_text(encoding='utf-8'))['databases'][0]
+
+    def test_current_run_changes_between_status_read_and_evidence_write(self):
+        self._requested_only()
+        self.assertEqual(self.launch_late()[0], 0)                       # confirmed, no evidence yet
+        self.assertIsNone(self.apply_json())
+        real = safe_apply.wait_update
+
+        def read_then_new_run(root, task, db_id, run_id, seconds):
+            result = real(root, task, db_id, run_id, seconds)
+            data = self.journal()                                       # a new apply begins meanwhile
+            data['runs'].append({'run_id': 'e' * 12, 'db': 'demo-test', 'task': 'TASK-DEMO', 'stages': []})
+            self.journal_file().write_text(json.dumps(data), encoding='utf-8')
+            return result
+        with patch.object(safe_apply, 'wait_update', side_effect=read_then_new_run):
+            code, output = self.status()
+        self.assertEqual(code, 1, output)
+        self.assertIn('актуальный прогон задачи — eeeeeeeeeeee', output)
+        self.assertIsNone(self.apply_json())
+
+    def test_invalid_update_limit_stops_before_refresh_and_load(self):
+        self._repo_profile()
+        self.db = self.db_with_repo()
+        self.db['apply_update_timeout_seconds'] = 59
+        self.save_profile()
+        import safe_repository
+        with patch.object(safe_repository, 'before_apply') as refresh, \
+             patch.object(safe_apply, 'run_guard', return_value=0) as guard:
+            out, err = io.StringIO(), io.StringIO()
+            argv = ['safe_apply.py', '--task', 'TASK-DEMO', '--db', 'demo-test', '--project-root', str(self.root)]
+            with patch.object(sys, 'argv', argv), redirect_stdout(out), redirect_stderr(err):
+                code = safe_apply.main()
+        self.assertEqual(code, 2, out.getvalue() + err.getvalue())
+        self.assertIn('apply_update_timeout_seconds', err.getvalue())
+        refresh.assert_not_called()
+        guard.assert_not_called()
+        self.assertEqual(self.stages(), [])                              # no platform call at all
+        self.assertFalse(self.journal_file().exists())
 
     def test_update_limit_is_validated(self):
         self.assertEqual(safe_apply.update_timeout_seconds({}), safe_apply.DEFAULT_UPDATE_TIMEOUT_SECONDS)
