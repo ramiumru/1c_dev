@@ -54,10 +54,20 @@ mode = os.environ.get('FAKE_V8_' + stage.upper() + ('_TEMP' if temp else ''), 'o
 hang = float(os.environ.get('FAKE_V8_HANG_SECONDS', '30'))
 if stage == 'load':
     src = pathlib.Path(val('/LoadConfigFromFiles'))
+    if mode == 'hang':
+        time.sleep(hang)
+    if '-updateConfigDumpInfo' in args:            # the platform rewrites the service file in -ConfigDir
+        (src / 'ConfigDumpInfo.xml').write_text('<ConfigDumpInfo updated="by-load"/>', encoding='utf-8')
+    tamper = os.environ.get('FAKE_V8_TAMPER')       # the working file is edited during the load ...
+    original = pathlib.Path(tamper).read_bytes() if tamper else None
+    if tamper:
+        pathlib.Path(tamper).write_bytes(b'// tampered while the platform was loading\n')
     for rel in pathlib.Path(val('-listFile')).read_text(encoding='utf-8-sig').splitlines():
         if rel.strip():
             dst = main / rel.strip(); dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src / rel.strip(), dst)
+            shutil.copyfile(src / rel.strip(), dst)  # what the loader saw under the actual -ConfigDir
+    if tamper:
+        pathlib.Path(tamper).write_bytes(original)   # ... and put back before safe_apply re-reads it
 elif stage == 'update':
     if mode in ('ok', 'hang_applied') and main.exists():
         shutil.copytree(main, dbcfg, dirs_exist_ok=True)
@@ -168,8 +178,11 @@ class ConfirmAppliedTests(unittest.TestCase):
                     f'spec_version: 1\nscope_hash: {h}\n```\n' + body)
         self._write(f'specs/{task}/06_change_report.md', f'```yaml\nspec_version: 1\nscope_hash: {h}\n```\n'
                     '## Изменённые файлы\n' + ''.join(f'- {f}\n' for f in files))
+        import review_fingerprint
+        content = review_fingerprint.compute(self.root, list(files))
         self._write(f'pilot-control/{task}/review.md', '```yaml\nverdict: approved\nreviewed_by: 1c-reviewer\n'
-                    f'reviewed_at: 2026-11-20T11:00:00+03:00\nspec_version: 1\nscope_hash: {h}\n```\n')
+                    f'reviewed_at: 2026-11-20T11:00:00+03:00\nspec_version: 1\nscope_hash: {h}\n'
+                    f'content_hash: {content}\n```\n')
 
     def _write(self, rel, text):
         path = self.root / rel
@@ -682,7 +695,9 @@ function Get-CimInstance {
     def _repo_main(self, *argv):
         import safe_repository
         out, err = io.StringIO(), io.StringIO()
+        operator = {'by': 'operator-terminal', 'action': 'fixture', 'at': '2026-11-30T00:00:00+00:00', 'os_user': 'fixture'}
         with patch.object(sys, 'argv', ['safe_repository.py', '--project-root', str(self.root), *argv]), \
+             patch.object(safe_repository.operator_confirm, 'require', return_value=operator), \
              redirect_stdout(out), redirect_stderr(err):
             code = safe_repository.main()
         return code, out.getvalue() + err.getvalue()

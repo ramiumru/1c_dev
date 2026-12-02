@@ -106,6 +106,7 @@ reviewed_by: 1c-reviewer
 reviewed_at: <ISO 8601 с timezone, напр. 2026-01-01T12:00:00Z>
 spec_version: <из 03_solution_spec.md — должен совпадать>
 scope_hash: <пересчитанный через python scripts/scope_hash.py --spec ...>
+content_hash: <вывод python scripts/review_fingerprint.py --task <TASK-ID>>
 ```
 плюс секции: «Сверка со спецификацией», «Scope», «Регрессии и риски», «Запросы и
 производительность», «Права и RLS», «Интеграционные контракты», «06_change_report»,
@@ -115,6 +116,14 @@ scope_hash: <пересчитанный через python scripts/scope_hash.py 
 **`scope_hash` в review.md** ревьюер обязан пересчитать самостоятельно командой
 `python scripts/scope_hash.py --spec specs/<TASK-ID>/03_solution_spec.md` и сверить со
 значением в yaml-блоке spec. Перенос хеша из spec без пересчёта недопустим.
+
+**`content_hash` (обязательно для `approved`):** после проверки исходников выполнить
+`python scripts/review_fingerprint.py --task <TASK-ID>` и перенести строку `content_hash: …`
+в yaml-блок. Отпечаток связывает verdict с точным списком файлов «Изменённые файлы» 06 и их
+содержимым (review-content-v1). Guard и safe_apply пересчитывают его перед загрузкой: любое
+изменение списка или файла после review требует нового review. Отпечаток считает только
+ревьюер; Harness и другие агенты его не пишут. Файлы 06 обязаны входить в «Затрагиваемые
+файлы» spec (guard отклоняет остальные).
 
 **`spec_version` в review.md** должен соответствовать `spec_version` из `03_solution_spec.md`.
 Если спецификация обновилась (новая версия), старое заключение недействительно — требуется
@@ -161,7 +170,8 @@ scope_hash: <пересчитанный через python scripts/scope_hash.py 
    подписки, экспортные процедуры) — сверка через MCP `v8std` (при доступности, иначе
    fallback `AGENTS.md`/project).
 5. Сформировать полный текст заключения (verdict + Findings + yaml-блок с `spec_version`
-   и `scope_hash`). Вычислить/сверить `scope_hash`.
+   и `scope_hash`). Вычислить/сверить `scope_hash`; для `approved` — `content_hash` командой
+   `python scripts/review_fingerprint.py --task <TASK-ID>`.
    **`spec_version` в тексте заключения** взять из `03_solution_spec.md` (машиночитаемый блок).
 6. **Вернуть полный текст заключения в результате Task** — не сохранять на диск.
    `1c-do` сохраняет полученный текст дословно в `pilot-control/<TASK-ID>/review.md`.

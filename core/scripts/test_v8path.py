@@ -27,11 +27,13 @@ FAKE_SKILL = r'''param(
   [string]$UserName, [string]$UserNameEnv, [string]$PasswordEnv, [string]$ConfigDir,
   [string]$Mode, [string]$Files, [string]$Extension, [string]$OutputFile)
 # HARNESS_STAGE_PROTOCOL: 1
+# HARNESS_LOAD_FINISH_SIGNAL: 1
 if ($env:HARNESS_STAGE_MARKER) { [IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'ack') }
 $name = Split-Path -Leaf $PSCommandPath
 if ($env:HARNESS_STAGE_MARKER) { [IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }
 [IO.File]::AppendAllText((Join-Path $env:V8_CAPTURE_DIR 'calls.txt'), "$name|$V8Path`n")
 if ($OutputFile) { [IO.File]::WriteAllText($OutputFile, 'fixture dt') }
+if ($env:HARNESS_STAGE_MARKER) { [IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-finished') }
 $code = [Environment]::GetEnvironmentVariable('FAKE_EXIT_' + ($name -replace '\.ps1$','' -replace '-','_'))
 if ($code) { exit [int]$code }
 exit 0
@@ -124,6 +126,10 @@ class EntryPointTests(Fixture):
         report = self.root / 'specs/TASK-DEMO/06_change_report.md'
         report.parent.mkdir(parents=True)
         report.write_text('## Изменённые файлы\n- ' + PLAN + '\n', encoding='utf-8')
+        import review_fingerprint  # guard is a fixture; safe_apply still checks the reviewed snapshot
+        review = self.root / 'pilot-control/TASK-DEMO/review.md'
+        review.parent.mkdir(parents=True, exist_ok=True)
+        review.write_text('```yaml\ncontent_hash: ' + review_fingerprint.compute(self.root, [PLAN]) + '\n```\n', encoding='utf-8')
         self.env = patch.dict(os.environ, {'PWSH': shutil.which('pwsh') or shutil.which('powershell'),
                                            'V8_CAPTURE_DIR': str(self.capture)})
         self.env.start()

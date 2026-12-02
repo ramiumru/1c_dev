@@ -17,6 +17,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+import operator_confirm
 from repository_support import validate_repository_address, refresh_repository_credentials, RESERVED_CREDENTIAL_ENV
 
 RESERVED_ENV = RESERVED_CREDENTIAL_ENV
@@ -301,7 +302,7 @@ def credentials_status(root, db_id, request_id):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('action', choices=['check', 'plan', 'save', 'credentials', 'credentials-status'])
     parser.add_argument('--db', required=True)
     parser.add_argument('--v8path')
@@ -336,9 +337,31 @@ def main():
                 raise ValueError('plan does not accept approval')
             report = plan(Path.cwd(), db_id, updates)[3]
         else:
+            planned = plan(Path.cwd(), db_id, updates)[3]
+            attest = {k: v for k, v in planned['changes'].items()
+                      if k in ('repository.binding_confirmed', 'repository.allow_write') and v is True}
+            operator = None
+            if attest:
+                # the approval token is printed by plan: the agent sees it, so it is no proof of a human
+                operator = operator_confirm.require(
+                    'подтвердить привязку ИБ к хранилищу / разрешить запись (repository_setup save)',
+                    [f'база: {db_id}', f"хранилище: {planned['target']['repository'].get('path')}",
+                     'изменения: ' + ', '.join(f'{k}={v}' for k, v in attest.items()),
+                     'привязка проверена в Конфигураторе этой ИБ лично'])
             report = save(Path.cwd(), db_id, updates, approval)
+            if operator:
+                # stored outside the profile (a timestamp in the profile would change its fingerprint)
+                report['operator_confirmation'] = operator
+                audit = Path.cwd() / 'logs' / 'repository-setup' / 'operator-confirmations.jsonl'
+                audit.parent.mkdir(parents=True, exist_ok=True)
+                with open(audit, 'a', encoding='utf-8') as stream:
+                    stream.write(json.dumps(dict(operator, db=db_id, status=report['status'], changes=attest,
+                                                 approval_token=approval), ensure_ascii=False) + '\n')
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
+    except operator_confirm.NotConfirmed as exc:
+        print(json.dumps({'status': 'blocked', 'error': str(exc), 'operator_required': True}, ensure_ascii=False))
+        return 7
     except (OSError, ValueError, TypeError, KeyError) as exc:
         # Do not echo malformed file contents or credential values from parser exceptions.
         error = 'invalid JSON file' if isinstance(exc, json.JSONDecodeError) else str(exc)

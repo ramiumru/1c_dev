@@ -33,6 +33,7 @@ reviewed_by: 1c-reviewer
 reviewed_at: <ISO 8601 с timezone, напр. 2026-01-01T12:00:00Z>
 spec_version: 1
 scope_hash: <hash из spec или пересчитанный>
+content_hash: <вывод python scripts/review_fingerprint.py --task <TASK-ID>>
 ```
 плюс секции: «Сверка со спецификацией», «Scope», «Регрессии и риски», «Запросы и
 производительность», «Права и RLS», «Интеграционные контракты», «06_change_report»,
@@ -47,6 +48,13 @@ scope_hash: <hash из spec или пересчитанный>
   нарушение контрактов/прав. Разработка должна вернуться к `1c-developer`/`1c-analyst`.
 
 ## Что проверять
+- **content_hash (обязательно для `approved`):** после проверки исходников выполнить
+  `python scripts/review_fingerprint.py --task <TASK-ID>` и перенести строку `content_hash: …`
+  в yaml-блок. Отпечаток связывает verdict с точным списком файлов «Изменённые файлы» 06 и их
+  содержимым (review-content-v1). Guard и safe_apply пересчитывают его перед загрузкой: любое
+  изменение списка или файла после review требует нового review. Отпечаток считает только
+  ревьюер; Harness и другие агенты его не пишут. Файлы 06 обязаны входить в «Затрагиваемые
+  файлы» spec (guard отклоняет остальные).
 - **scope_hash (обязательно):** пересчитать хеш самостоятельно командой
   `python scripts/scope_hash.py --spec specs/<TASK-ID>/03_solution_spec.md`
   и сверить с значением в yaml-блоке spec, `06_change_report.md` и `review.md`.
@@ -138,7 +146,8 @@ scope_hash: <hash из spec или пересчитанный>
    fallback `AGENTS.md`/project).
 5. Сформировать полный текст заключения (verdict + Findings + yaml-блок с `spec_version`
    и `scope_hash`). Вычислить/сверить `scope_hash` командой
-   `python scripts/scope_hash.py --spec specs/<TASK-ID>/03_solution_spec.md`.
+   `python scripts/scope_hash.py --spec specs/<TASK-ID>/03_solution_spec.md`; для `approved`
+   добавить `content_hash` из `python scripts/review_fingerprint.py --task <TASK-ID>`.
 6. **Вернуть полный текст заключения в результате Task** — не сохранять на диск.
    `1c-do` сохраняет полученный текст дословно в `pilot-control/<TASK-ID>/review.md`.
    Ревьюер не записывает файлы через `edit`.

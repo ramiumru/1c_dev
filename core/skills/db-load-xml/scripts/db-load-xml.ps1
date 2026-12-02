@@ -161,6 +161,10 @@ function Get-ExitAnnotation {
 }
 
 # HARNESS_STAGE_PROTOCOL: 1
+# HARNESS_LOAD_FINISH_SIGNAL: 1
+# "platform-finished" is written only after the platform process has returned (Start-Process -Wait /
+# ibcmd WaitForExit). A shell that ends after "platform-started" without it proves nothing about the
+# platform process, which may outlive the shell.
 # Stage protocol with safe_apply: "ack" first (this skill speaks the protocol; any exit before
 # "platform-started" is an explicit refusal before launch), "platform-started" right before 1cv8/ibcmd.
 if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'ack') }
@@ -347,6 +351,7 @@ try {
         # Harness stage protocol: the platform is launched now
         if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }
         $__ib = Invoke-IbcmdProcess $V8Path $arguments
+        if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-finished') }
         $output = $__ib.Output
         $exitCode = $__ib.ExitCode
         if ($exitCode -ne 0) {
@@ -454,6 +459,8 @@ try {
     # Harness stage protocol: the platform is launched now
     if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }
     $process = Start-Process -FilePath $V8Path -ArgumentList $arguments -NoNewWindow -Wait -PassThru
+    # Harness stage protocol: the platform process has returned
+    if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-finished') }
     $exitCode = $process.ExitCode
 
     # --- Read log ---

@@ -378,8 +378,8 @@ Triage: docs-fix / quick-fix / SDD — критерии и promotion-тригг�
            baseline БД с repository — состояние по умолчанию `UNKNOWN`. Перед делегированием
            спросить пользователя через `question`: подтверждает ли он совместимость baseline БД с
            repository (или выполнил baseline sync repository → БД)? Явное подтверждение →
-           зафиксировать в брифе апликера (апликер передаёт `--baseline confirmed` в
-           `safe_apply.py`). Отказ/неизвестность → apply НЕ делегировать: вернуть «DB baseline
+           передать пользователю команду apply с `--baseline confirmed` для его терминала
+           (шаг оператора: см. «Шаги оператора» в `rules/apply-procedure.md`); апликер этот флаг не передаёт — он запрещён правами. Отказ/неизвестность → apply НЕ делегировать: вернуть «DB baseline
            state: UNKNOWN — для high-risk apply требуется подтверждение/baseline sync
            repository → БД, после чего apply повторяется». **Guard технически блокирует
            high-risk apply при `--baseline unknown`** (FAIL: «high-risk apply BLOCKED»;

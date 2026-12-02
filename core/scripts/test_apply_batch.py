@@ -27,6 +27,10 @@ import safe_apply
 SCRIPTS = Path(__file__).resolve().parent
 PLAN = 'projects/demo/src/CommonModules/Demo/Ext/Module.bsl'
 SECRET = 'fixture-db-secret-42'
+LOAD_TOKENS = '# HARNESS_STAGE_PROTOCOL: 1\n# HARNESS_LOAD_FINISH_SIGNAL: 1\n'
+# operator steps are confirmed in the operator's terminal (test_operator_confirm.py covers that);
+# here the confirmation is a fixture so the journal logic is exercised
+OPERATOR = {'by': 'operator-terminal', 'action': 'fixture', 'at': '2026-11-30T00:00:00+00:00', 'os_user': 'fixture'}
 REPO_ADDRESS = 'http://repo.invalid/demo_repo'
 REPO_USER = 'fixture-repo-user'
 REPO_SECRET_SUFFIX = '-"quoted"-secret-7'
@@ -111,11 +115,19 @@ class ApplyBatchTests(unittest.TestCase):
         if not report.exists():
             report.parent.mkdir(parents=True)
             report.write_text('## Изменённые файлы\n- ' + PLAN + '\n', encoding='utf-8')
+        review = self.root / 'pilot-control' / task / 'review.md'
+        if not review.exists():  # the guard is a fixture here; safe_apply still checks content_hash
+            import review_fingerprint
+            review.parent.mkdir(parents=True, exist_ok=True)
+            review.write_text('```yaml\nverdict: approved\ncontent_hash: '
+                              + review_fingerprint.compute(self.root, [PLAN]) + '\n```\n', encoding='utf-8')
         argv = ['safe_apply.py', '--task', task, '--db', db, '--project-root', str(self.root), *extra]
         out, err = io.StringIO(), io.StringIO()
         env = {f'FAKE_V8_{k.upper()}': v for k, v in modes.items()}
         with patch.dict(os.environ, env), patch.object(sys, 'argv', argv), \
-             patch.object(safe_apply, 'run_guard', return_value=0), redirect_stdout(out), redirect_stderr(err):
+             patch.object(safe_apply, 'run_guard', return_value=0), \
+             patch.object(safe_apply.operator_confirm, 'require', return_value=OPERATOR), \
+             redirect_stdout(out), redirect_stderr(err):
             code = safe_apply.main()
         return code, out.getvalue() + err.getvalue()
 
@@ -179,6 +191,7 @@ class ApplyBatchTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         runs = self.journal()['runs']
         self.assertIn('checked', runs[0]['resolution']['reason'])
+        self.assertEqual(runs[0]['resolution']['confirmed_by']['by'], 'operator-terminal')
 
     def test_killed_runner_leaves_started_stage_that_blocks(self):
         # the shell killed safe_apply mid-stage: the journal still says "started"
@@ -247,7 +260,7 @@ class ApplyBatchTests(unittest.TestCase):
         code, output, refreshes = self._apply_repo(load='nodump')
         self.assertEqual((code, len(refreshes)), (1, 1), output)
         stage = self.journal()['runs'][-1]['stages'][0]
-        self.assertEqual((stage['outcome'], stage['signal']), ('failed_after_launch', 'platform-started'))
+        self.assertEqual((stage['outcome'], stage['signal']), ('failed_after_launch', 'platform-finished'))
         self.assertIn('после запуска платформы', output)
         calls = len(self.stages())
         code, output, refreshes = self._apply_repo()
@@ -385,10 +398,22 @@ exit 1
         stage = self.journal()['runs'][-1]['stages'][0]
         self.assertEqual((stage['outcome'], stage['signal']), ('failed_before_launch', 'incompatible'))
 
+    def test_installed_load_skill_without_finish_signal_is_not_started(self):
+        # an earlier db-load-xml speaks the stage protocol but never reports platform-finished:
+        # its shell exit would prove nothing about the Designer -> refused before it runs
+        self._install_skill('db-load-xml', '# HARNESS_STAGE_PROTOCOL: 1\n' + self.OLD_SKILL)
+        code, output = self.apply()
+        self.assertEqual(code, 1, output)
+        self.assertIn('HARNESS_LOAD_FINISH_SIGNAL', output)
+        self.assertFalse((self.root / 'tmp/old-skill-ran.txt').exists())
+        stage = self.journal()['runs'][-1]['stages'][0]
+        self.assertEqual((stage['outcome'], stage['signal']), ('failed_before_launch', 'incompatible'))
+        self.assertEqual(self.journal()['runs'][-1]['load_snapshot_state'], 'removed: load failed_before_launch')
+
     def test_skill_without_signal_is_unconfirmed_and_blocks(self):
         # claims the protocol but sends no signal, touches a file and fails: nothing confirmed
         self._repo_profile()
-        self._install_skill('db-load-xml', '# HARNESS_STAGE_PROTOCOL: 1\n' + self.OLD_SKILL)
+        self._install_skill('db-load-xml', LOAD_TOKENS + self.OLD_SKILL)
         code, output, refreshes = self._apply_repo()
         self.assertEqual(code, 1, output)
         self.assertTrue((self.root / 'tmp/old-skill-ran.txt').exists())
@@ -401,7 +426,7 @@ exit 1
         self.assertEqual(refreshes, [])
 
     def test_success_without_signal_is_not_success(self):
-        self._install_skill('db-load-xml', '# HARNESS_STAGE_PROTOCOL: 1\n' + self.OLD_SKILL.replace('exit 1', 'exit 0'))
+        self._install_skill('db-load-xml', LOAD_TOKENS + self.OLD_SKILL.replace('exit 1', 'exit 0'))
         code, output = self.apply()
         self.assertEqual(code, 1, output)
         self.assertEqual(self.stages(), [])   # db-update never ran (fake platform untouched)
@@ -409,6 +434,7 @@ exit 1
 
     # --- review of 41ff301 ---------------------------------------------------------------------
     ACK_ONLY_SKILL = r"""# HARNESS_STAGE_PROTOCOL: 1
+# HARNESS_LOAD_FINISH_SIGNAL: 1
 param([string]$V8Path, [string]$InfoBasePath, [string]$InfoBaseServer, [string]$InfoBaseRef,
   [string]$UserName, [string]$UserNameEnv, [string]$PasswordEnv, [string]$ConfigDir, [string]$Mode,
   [string]$Files, [string]$Extension)

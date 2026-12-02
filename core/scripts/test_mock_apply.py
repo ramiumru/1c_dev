@@ -14,7 +14,8 @@ JSONL журнал внутри TemporaryDirectory. Требует Windows Power
 4. Ошибка update: вызваны load и update в порядке, exit ненулевой.
 5. Нет повторных или лишних вызовов.
 6. -InfoBasePath в обоих вызовах равен точному пути тестовой базы.
-7. load получает точные -ConfigDir, -Mode Partial, -Files.
+7. load получает -ConfigDir снимка (logs/apply-snapshots/...), -Mode Partial, точные -Files;
+   загрузчик читает по этому -ConfigDir согласованные байты файла.
 8. load и update получают точное -UserName Администратор.
 9. Параметры пароля отсутствуют.
 10. backup_mode: external не требует backup.md.
@@ -36,6 +37,7 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from scope_hash import compute_scope_hash
+import review_fingerprint
 
 UNICODE_USERNAME = "Администратор"
 
@@ -116,6 +118,7 @@ reviewed_by: 1c-reviewer
 reviewed_at: 2026-01-01T12:00:00+00:00
 spec_version: 1
 scope_hash: {h}
+content_hash: {review_fingerprint.compute(tdpath, review_fingerprint.plan_for_task(tdpath, task_id))}
 ```
 """
     (control_dir / "review.md").write_text(review, encoding="utf-8")
@@ -135,6 +138,7 @@ def create_fake_skills(tdpath: Path, exit_codes: dict) -> Path:
         # JSONL writer: append one line per call. Log path embedded directly.
         runner_script = f'''# Fake runner for {skill_name}
 # HARNESS_STAGE_PROTOCOL: 1
+# HARNESS_LOAD_FINISH_SIGNAL: 1
 if ($env:HARNESS_STAGE_MARKER) {{ [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }}
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.Encoding]::UTF8
@@ -145,13 +149,21 @@ if (Test-Path $logFile) {{
     $existing = Get-Content $logFile -Encoding UTF8 -ErrorAction SilentlyContinue
     if ($existing) {{ $seq = @($existing).Count + 1 }}
 }}
+$seen = $null
+$cd = [array]::IndexOf($args, '-ConfigDir'); $fl = [array]::IndexOf($args, '-Files')
+if ($cd -ge 0 -and $fl -ge 0) {{
+    $p = Join-Path $args[$cd + 1] $args[$fl + 1]
+    if (Test-Path -LiteralPath $p) {{ $seen = [System.IO.File]::ReadAllText($p) }}
+}}
 $entry = @{{
     sequence = $seq
     skill = '{skill_name}'
     args = @($args)
+    seen = $seen
 }}
 $json = $entry | ConvertTo-Json -Compress -Depth 3
 $json | Out-File -FilePath $logFile -Encoding UTF8 -Append
+if ($env:HARNESS_STAGE_MARKER) {{ [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-finished') }}
 $exitCode = 0
 $envVal = [Environment]::GetEnvironmentVariable('{env_key}')
 if ($envVal) {{ $exitCode = [int]$envVal }}
@@ -335,9 +347,13 @@ def main() -> int:
             results.append(("load -InfoBasePath exact", load_ib == expected_ib_path, f"got={load_ib}"))
             results.append(("update -InfoBasePath exact", update_ib == expected_ib_path, f"got={update_ib}"))
 
-            # -ConfigDir exact
-            load_cd = get_arg_value(load_call, "-ConfigDir")
-            results.append(("load -ConfigDir exact", load_cd == "projects/collector/src", f"got={load_cd}"))
+            # -ConfigDir: the reviewed snapshot, not the live configSrc; the loader read the reviewed bytes
+            load_cd = get_arg_value(load_call, "-ConfigDir") or ""
+            results.append(("load -ConfigDir is the reviewed snapshot",
+                             "apply-snapshots" in load_cd.replace("\\", "/") and load_cd.replace("\\", "/").endswith("/src"),
+                             f"got={load_cd}"))
+            results.append(("loader saw the reviewed bytes", (load_call.get("seen") or "").replace("\r\n", "\n") == "// test\n",
+                            f"got={load_call.get('seen')!r}"))
 
             # -Mode Partial
             load_mode = get_arg_value(load_call, "-Mode")

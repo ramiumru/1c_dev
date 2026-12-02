@@ -29,6 +29,8 @@ validate.py — единая переносимая локальная пров�
 Запуск:
   python scripts/validate.py
   python scripts/validate.py --skip-smoke   (пропустить smoke-тест установщика)
+  python scripts/validate.py --skip-suite apply-batch   (служебно: пропустить тяжёлый
+      регрессионный набор, уже прогнанный вызывающей проверкой; пропуск даёт WARN)
 
 Exit codes:
   0 — все проверки пройдены
@@ -113,6 +115,11 @@ REQUIRED_FILES_SOURCE = [
     "core/scripts/test_v8path.py",
     "core/scripts/test_apply_batch.py",
     "core/scripts/test_confirm_applied.py",
+    "core/scripts/operator_confirm.py",
+    "core/scripts/test_operator_confirm.py",
+    "core/scripts/review_fingerprint.py",
+    "core/scripts/test_review_binding.py",
+    "core/scripts/test_agent_permissions.py",
     "core/scripts/os_lock.py",
     "docs/experiments/repository-load-probe.ps1",
     "core/scripts/test_development_preflight.py",
@@ -181,6 +188,10 @@ REQUIRED_FILES_INSTALLED = [
     "scripts/test_v8path.py",
     "scripts/test_apply_batch.py",
     "scripts/test_confirm_applied.py",
+    "scripts/operator_confirm.py",
+    "scripts/test_operator_confirm.py",
+    "scripts/review_fingerprint.py",
+    "scripts/test_review_binding.py",
     "scripts/os_lock.py",
     "scripts/test_development_preflight.py",
     "scripts/development_preflight.py",
@@ -469,9 +480,13 @@ def check_kilo_permission_order(rep: Report) -> None:
             ("bash", "python scripts/safe_backup.py --task TASK-1 --db test", "allow"),
             ("bash", "python scripts/applier_guard.py --help", "allow"),
             ("bash", "python scripts/bsl-check.py file.bsl", "allow"),
-            ("bash", "python scripts/evil_script.py", "ask"),
-            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-list/scripts/db-list.ps1", "allow"),
-            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-load-xml/scripts/db-load-xml.ps1", "ask"),
+            ("bash", "python scripts/evil_script.py", "deny"),
+            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-dump-xml/scripts/db-dump-xml.ps1 -ConfigDir x", "allow"),
+            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-load-xml/scripts/db-load-xml.ps1", "deny"),
+            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-dump-xml/scripts/../../db-load-xml/scripts/db-load-xml.ps1", "deny"),
+            ("bash", "python scripts/safe_apply.py --task TASK-1 --db test --confirm-applied", "allow"),
+            ("bash", "python scripts/safe_apply.py --task TASK-1 --db test --resolve-unknown-outcome x", "deny"),
+            ("bash", "python scripts/safe_apply.py --task TASK-1 --db test --baseline confirmed", "deny"),
             ("edit", ".v8-project.json", "deny"),
             ("edit", "pilot-control/TASK-1/review.md", "deny"),
             ("skill", "db-list", "allow"),
@@ -510,13 +525,15 @@ def check_kilo_permission_order(rep: Report) -> None:
         ],
         "1c-developer": [
             ("bash", "python scripts/bsl-check.py file.bsl", "allow"),
-            ("bash", "python scripts/safe_apply.py --help", "default"),
+            ("bash", "python scripts/safe_apply.py --help", "deny"),
+            ("bash", "powershell.exe -NoProfile -File .kilo/skills/form-add/scripts/form-add.ps1 -FormName X", "allow"),
+            ("bash", "powershell.exe -NoProfile -File .kilo/skills/form-add/../db-load-xml/scripts/db-load-xml.ps1", "deny"),
             ("edit", "projects/test/src/file.bsl", "allow"),
             ("edit", ".v8-project.json", "deny"),
         ],
         "1c-analyst": [
             ("bash", "python scripts/scope_hash.py --spec file.md", "allow"),
-            ("bash", "python scripts/safe_apply.py --help", "default"),
+            ("bash", "python scripts/safe_apply.py --help", "deny"),
             ("edit", "specs/TASK-1/03_solution_spec.md", "allow"),
             ("edit", "projects/test/src/file.bsl", "deny"),
             ("skill", "meta-info", "allow"),
@@ -872,13 +889,38 @@ def check_development_preflight(rep: Report) -> None:
         rep.error(f"development-preflight: {r.stdout[-2000:]} {r.stderr[-2000:]}")
 
 
+# Полный тест установки Codex: шесть тестов, четыре прогона установщика и вложенный
+# validate --skip-smoke установленной копии без дублированных тяжёлых наборов.
+CODEX_ADAPTER_TIMEOUT = 360
+
+# Тяжёлые регрессионные наборы, которые вызывающая проверка может пропустить через
+# --skip-suite, если сама доказала, что тот же набор уже прогнан на тех же байтах.
+SKIPPABLE_SUITES = ("apply-batch", "confirm-applied", "review-binding", "repository")
+
+
+def _timeout_tail(exc: subprocess.TimeoutExpired, limit: int = 3000) -> str:
+    out = exc.stdout or ""
+    err = exc.stderr or ""
+    if isinstance(out, bytes):
+        out = out.decode("utf-8", "replace")
+    if isinstance(err, bytes):
+        err = err.decode("utf-8", "replace")
+    tail = (out + err)[-limit:].strip()
+    return tail or "(вывода нет)"
+
+
 def check_codex_adapter(rep: Report, skip_smoke: bool) -> None:
     if IS_SOURCE_REPO:
         cmd = [sys.executable, str(ROOT / "core/scripts/test_codex_adapter.py")]
         if skip_smoke:
             cmd.append("--source-only")
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", timeout=360)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", timeout=CODEX_ADAPTER_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            rep.error(f"codex-adapter: превышен лимит {CODEX_ADAPTER_TIMEOUT} с на test_codex_adapter.py; "
+                      f"хвост вывода: {_timeout_tail(exc)}")
+            return
         if result.returncode == 0:
             rep.ok("codex-adapter: source contracts" if skip_smoke else
                    "codex-adapter: native skills/agents, migration, repeated update and user-file protection")
@@ -946,6 +988,34 @@ def check_confirm_applied_regressions(rep: Report) -> None:
         rep.ok("confirm-applied: interrupted apply closed only by main+DB configuration check; scope/profile/capture enforced")
     else:
         rep.error(f"confirm-applied: {result.stdout[-1000:]} {result.stderr[-3000:]}")
+
+
+def check_operator_steps(rep: Report) -> None:
+    scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
+    tests = ["test_operator_confirm.py"] + (["test_agent_permissions.py"] if IS_SOURCE_REPO else [])
+    for name in tests:
+        result = subprocess.run([sys.executable, str(scripts / name)], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=300)
+        tail = (result.stdout + result.stderr)[-3000:]
+        if result.returncode != 0:
+            rep.error(f"operator-steps: {name}: {tail}")
+        elif "skipped" in tail and "OK (skipped" in tail:
+            rep.warn(f"operator-steps: {name}: часть проверок пропущена — {tail.strip().splitlines()[-1]}")
+        else:
+            rep.ok(f"operator-steps: {name}: agent route refused, operator terminal route works, bash rules checked")
+
+
+def check_review_binding_regressions(rep: Report) -> None:
+    scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
+    result = subprocess.run([sys.executable, str(scripts / "test_review_binding.py")], capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=300)
+    tail = (result.stdout + result.stderr)[-3000:]
+    if result.returncode != 0:
+        rep.error(f"review-binding: {tail}")
+    elif "OK (skipped" in tail or "Ran 0 tests" in tail:
+        rep.warn(f"review-binding: тесты пропущены — {tail.strip().splitlines()[-1]}")
+    else:
+        rep.ok("review-binding: 06 within spec, review content_hash, reviewed snapshot loaded and recorded")
 
 
 def check_load_probe_masking(rep: Report) -> None:
@@ -1138,6 +1208,13 @@ def _make_review_file(control_dir: Path, task: str, scope_hash: str,
                       reviewed_at: str = "2026-01-01T12:00:00+00:00") -> Path:
     task_dir = control_dir / task
     task_dir.mkdir(parents=True, exist_ok=True)
+    content_line = ""
+    try:  # reviewer's content_hash of the 06 file list (review_fingerprint.py) when the fixture has one
+        import review_fingerprint
+        root = control_dir.parent
+        content_line = "content_hash: " + review_fingerprint.compute(root, review_fingerprint.plan_for_task(root, task)) + "\n"
+    except (ImportError, OSError, ValueError):
+        pass
     review = f"""# Review: {task}
 
 ```yaml
@@ -1146,7 +1223,7 @@ reviewed_by: {reviewed_by}
 reviewed_at: {reviewed_at}
 spec_version: {spec_version}
 scope_hash: {scope_hash}
-```
+{content_line}```
 """
     review_path = task_dir / "review.md"
     review_path.write_text(review, encoding="utf-8")
@@ -3715,7 +3792,16 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(prog="validate.py", description="Единая локальная проверка агентской схемы 1С Dev.")
     parser.add_argument("--skip-smoke", action="store_true", help="Пропустить smoke-тест установщика")
+    parser.add_argument("--skip-suite", action="append", default=[], choices=SKIPPABLE_SUITES,
+                        help="Служебно: пропустить тяжёлый набор, уже прогнанный вызывающей проверкой (даёт WARN)")
     args = parser.parse_args()
+    skipped = set(args.skip_suite)
+
+    def suite(name, check):
+        if name in skipped:
+            rep.warn(f"{name}: пропущен по --skip-suite; результат этого набора здесь не получен")
+        else:
+            check(rep)
 
     rep = Report()
     print(f"=== validate: ROOT={ROOT} (mode: {'source' if IS_SOURCE_REPO else 'installed'}) ===")
@@ -3773,11 +3859,13 @@ def main() -> int:
     check_confirmed_regressions(rep)
     check_guard_hardening_regressions(rep)
     check_v8path_regressions(rep)
-    check_apply_batch_regressions(rep)
-    check_confirm_applied_regressions(rep)
+    suite("apply-batch", check_apply_batch_regressions)
+    suite("confirm-applied", check_confirm_applied_regressions)
+    check_operator_steps(rep)
+    suite("review-binding", check_review_binding_regressions)
     check_load_probe_masking(rep)
     check_repository_setup_regressions(rep)
-    check_repository_regressions(rep)
+    suite("repository", check_repository_regressions)
     check_python_runtime_regressions(rep)
     check_codex_adapter(rep, args.skip_smoke)
     check_kilo_tools_field(rep)

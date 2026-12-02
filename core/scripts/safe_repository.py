@@ -18,6 +18,7 @@ from repository_support import (READ_OPS, WRITE_OPS, INTENTS, profile, object_na
                                 find_lock_receipt, required_objects, read_json, check_publication_evidence, find_diff_receipt,
                                 confirmed_lock_basis, denied_objects)
 from safe_apply import ROOT, find_skills_dir
+import operator_confirm
 
 
 # Agent shell tools (Kilo/OpenCode) allow at most 600 s per command: 1cv8 budget + grace
@@ -253,8 +254,11 @@ def _runner_command(root, db, operation, objects, log, version, timeout, keep_lo
     return args
 
 
-def execute(root, db_id, operation, objects, task, summary='', explicit_comment='', intent='', dry_run=False, existing_change=False, task_ref='', title='', description='', version=None, background=False, refresh_of=None):
+def execute(root, db_id, operation, objects, task, summary='', explicit_comment='', intent='', dry_run=False, existing_change=False, task_ref='', title='', description='', version=None, background=False, refresh_of=None, operator=None):
     root = Path(root).resolve()
+    if existing_change and operator is None and operation == 'commit':
+        # library callers too: an explicit standalone publication needs the operator's record
+        raise ValueError('repository: --existing-change requires the operator confirmation record')
     db = profile(root, db_id, operation)
     objects = object_names(objects)
     if background and operation not in READ_OPS:
@@ -332,7 +336,8 @@ def execute(root, db_id, operation, objects, task, summary='', explicit_comment=
                        'lock_token': token, 'lock_file': str(lock_path),
                        'lock_kind': lock_kind, 'refresh_of': str(refresh_of) if refresh_of else None,
                        'binding_evidence': 'user-confirmed profile' if db['repository'].get('binding_confirmed') is True else 'unverified; status does not prove binding',
-                       'automatic_retry_allowed': False, 'verification': evidence, 'keep_locked_requested': keep_locked}
+                       'automatic_retry_allowed': False, 'verification': evidence, 'keep_locked_requested': keep_locked,
+                       'operator_confirmation': operator}
             if background:
                 receipt.update(mode='background', deadline_utc=datetime.fromtimestamp(
                     time.time() + timeout + RUNNER_GRACE_SECONDS, timezone.utc).isoformat())
@@ -679,7 +684,7 @@ def wait_receipt(root, receipt_path, max_wait=WAIT_LIMIT_SECONDS, poll=5):
         time.sleep(min(poll, max(0.0, end - time.monotonic())) or 0.01)
 
 
-def reconcile(root, receipt_path, reason):
+def reconcile(root, receipt_path, reason, operator=None):
     """Explicit, audited release of a database whose run has no established outcome.
     Only after the user confirmed that neither a 1cv8 Designer for this base nor a Python runner
     is alive. Under the mutex: a pending run can no longer launch, a launched run can no longer
@@ -704,7 +709,8 @@ def reconcile(root, receipt_path, reason):
             previous = entry.get('state')
             entry['state'] = 'reconciled'
             entry['outcome_known'] = False  # reconciliation releases the barrier, it does not prove the outcome
-            entry.setdefault('reconciliations', []).append({'at': _now(), 'reason': reason.strip(), 'previous_state': previous})
+            entry.setdefault('reconciliations', []).append({'at': _now(), 'reason': reason.strip(), 'previous_state': previous,
+                                                            'confirmed_by': operator})
             _write_json(path, entry)
             _release_owner(lock_path, path, entry['lock_token'])
     print(f'repository: reconciled; database lock released; receipt={path} (outcome unverified, not evidence)')
@@ -801,7 +807,7 @@ def before_apply(root, db_id, task, files, config_src, dry_run):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--project-root', type=Path, default=ROOT)
     parser.add_argument('--db', default='')
     parser.add_argument('--operation', choices=sorted(READ_OPS | WRITE_OPS))
@@ -829,11 +835,26 @@ def main():
         if args.wait:
             return wait_receipt(args.project_root, args.wait, args.max_wait)
         if args.reconcile:
-            return reconcile(args.project_root, args.reconcile, args.reason)
+            if not args.reason or len(args.reason.strip()) < 10:
+                raise ValueError('repository: --reason must state what the user confirmed (no running 1cv8 Designer / runner)')
+            operator = operator_confirm.require(
+                'освободить базу (--reconcile)',
+                [f'квитанция: {args.reconcile}', f'что проверено: {args.reason.strip()}',
+                 'ни Designer 1cv8 по этой базе, ни процесс safe_repository/confirm-applied не работают'])
+            return reconcile(args.project_root, args.reconcile, args.reason, operator=operator)
         if not args.db or not args.operation:
             raise ValueError('repository: --db and --operation are required')
+        operator = None
+        if args.existing_change:
+            operator = operator_confirm.require(
+                'опубликовать изменение вне Harness (--existing-change)',
+                [f'база: {args.db}', f'операция: {args.operation}', f'объекты: {args.objects}'])
         return execute(args.project_root, args.db, args.operation, args.objects, args.task,
-                       args.summary, args.comment, args.intent, args.dry_run, args.existing_change, args.task_ref, args.title, args.description, args.version, args.background)
+                       args.summary, args.comment, args.intent, args.dry_run, args.existing_change, args.task_ref, args.title, args.description, args.version, args.background,
+                       operator=operator)
+    except operator_confirm.NotConfirmed as exc:
+        print(f'ERROR {exc}', file=sys.stderr)
+        return 7
     except (ValueError, OSError) as exc:
         print(f'ERROR {exc}', file=sys.stderr)
         return 2

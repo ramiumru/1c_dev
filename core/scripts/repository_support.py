@@ -473,7 +473,8 @@ def file_hashes(root, paths):
     return result
 
 
-def record_apply(root, task, db_id, files, config_src, confirmation=None, snapshot=None):
+def record_apply(root, task, db_id, files, config_src, confirmation=None, snapshot=None, review_content_hash='',
+                 run_id=None):
     """Publication evidence of an applied change. confirmation: how an interrupted run was closed
     (safe_apply --confirm-applied: platform check of the main and database configuration).
     snapshot: {'profile_hash', 'file_hashes'} that passed that check — recorded as is, and refused
@@ -492,6 +493,14 @@ def record_apply(root, task, db_id, files, config_src, confirmation=None, snapsh
     data = {'state': 'applied', 'db': db_id, 'profile_hash': profile_hash,
             'objects': required_objects(config_src, files), 'file_hashes': hashes,
             'method': confirmation['method'] if confirmation else 'safe_apply load+update succeeded'}
+    if review_content_hash:
+        data['review_content_hash'] = review_content_hash
+    if run_id:
+        # publication is bound to this run: a later run that may have changed the base and has no
+        # confirmed evidence of its own makes this record unusable (check_publication_evidence)
+        from datetime import datetime, timezone
+        data['run_id'] = run_id
+        data['recorded_at'] = datetime.now(timezone.utc).isoformat()
     if confirmation:
         data['confirmation'] = confirmation
     folder = receipt_root(root, task)
@@ -509,6 +518,34 @@ def unresolved_apply(root, db_id):
     return [(run.get('task'), run.get('run_id'), why) for _j, run, why in unresolved_for_database(Path(root), db_id)]
 
 
+def check_latest_run(root, task, db_id, entry, path):
+    """apply.json authorises publication only for the LATEST run of this task/database that could
+    have changed the base. Records without run_id (written before this rule) stay valid unless a
+    run that could have changed the base started after the record was written."""
+    import sys
+    from datetime import datetime, timezone
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from safe_apply import latest_launched_run, evidence_run_problem
+    latest = latest_launched_run(Path(root), task, db_id)
+    if entry.get('run_id'):
+        # new format: the record must point at an existing run that established it
+        problem = evidence_run_problem(Path(root), task, db_id, entry['run_id'], entry.get('confirmation'))
+        if problem:
+            raise ValueError(f'repository: apply evidence cannot be confirmed: {problem}; publication blocked')
+    if latest is None:
+        return
+    if entry.get('run_id'):
+        if latest.get('run_id') != entry['run_id']:
+            raise ValueError(f"repository: apply evidence belongs to run {entry['run_id']}, but the later run "
+                             f"{latest.get('run_id')} may have changed the base and has no confirmed evidence; "
+                             'publication blocked — repeat apply (or confirm-applied) for the current sources')
+        return
+    written = datetime.fromtimestamp(Path(path).stat().st_mtime, timezone.utc).isoformat()
+    if str(latest.get('started_at', '')) > written:
+        raise ValueError(f"repository: apply evidence predates run {latest.get('run_id')}, which may have changed "
+                         'the base and has no confirmed evidence; publication blocked')
+
+
 def check_publication_evidence(root, task, db, objects, existing_change):
     pending = unresolved_apply(root, db['id'])
     if pending:
@@ -522,6 +559,7 @@ def check_publication_evidence(root, task, db, objects, existing_change):
     if not path.is_file():
         raise ValueError('repository: no successful Harness apply evidence; standalone existing changes need --existing-change')
     entry = read_json(path)
+    check_latest_run(root, task, db['id'], entry, path)
     if (entry.get('state') != 'applied' or entry.get('db') != db['id']
             or entry.get('profile_hash') != fingerprint(db)
             or not set(objects) <= set(entry.get('objects', []))):
