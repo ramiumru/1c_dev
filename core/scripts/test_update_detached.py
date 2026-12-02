@@ -484,6 +484,84 @@ class DetachedUpdateTests(unittest.TestCase):
         with patch.object(sys, 'argv', argv), redirect_stdout(out), redirect_stderr(out):
             self.assertEqual(safe_apply.main(), 2)
 
+    # --- binding to the profile admitted for the load -----------------------------------------
+    def profile_b(self, **changes):
+        """Database B under the same id: another infobase (and whatever else the test changes)."""
+        cfg = json.loads((self.root / '.v8-project.json').read_text(encoding='utf-8'))
+        db = cfg['databases'][0]
+        db['path'] = str(self.root / 'other-base')
+        db.update(changes)
+        return json.dumps(cfg)
+
+    def platform_bases(self, stage):
+        """The /F argument the fake platform received for each call of a stage."""
+        import ast
+        calls = [ast.literal_eval(line) for line in self.stages()]
+        return [c[c.index('/F') + 1] for c in calls if stage in c]
+
+    def test_profile_swapped_between_load_and_request_never_reaches_the_runner_args(self):
+        self._repo_profile()
+        a_path = str(self.root / 'demo-base')
+        swapped = self.profile_b()
+        real = safe_apply.request_update
+
+        def swap_then_request(journal, root, task, db, plan_files):
+            (self.root / '.v8-project.json').write_text(swapped, encoding='utf-8')  # window 1
+            return real(journal, root, task, db, plan_files)
+        with patch.object(safe_apply, 'request_update', side_effect=swap_then_request):
+            code, output = self.apply()
+        state = self.wait_for(lambda: self.update_stage()['outcome'] not in ('requested', 'started')
+                              and self.update_stage(), what='runner decision')
+        self.assertEqual(self.platform_bases('/LoadConfigFromFiles'), [a_path])
+        self.assertEqual(self.platform_bases('/UpdateDBCfg'), [])     # no launch at all (never B)
+        self.assertEqual(state['outcome'], 'not_started', output)
+        self.assertIn('привязка прогона не совпадает', state['reason'])
+        binding = self.journal()['runs'][-1]['scope']['profile_binding']
+        self.assertEqual(state['admission_digest'], binding)           # inherited, not re-read
+        code, output = self.status()
+        self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
+        self.assertIsNone(self.apply_json())
+
+    def test_profile_swapped_after_runner_check_launches_on_the_checked_snapshot(self):
+        self._requested_only()
+        a_path = str(self.root / 'demo-base')
+        swapped = self.profile_b(environment='production')
+        real = safe_apply.review_content_hash
+
+        def last_check_then_swap(root, task):
+            value = real(root, task)          # the last step of the admission check
+            (self.root / '.v8-project.json').write_text(swapped, encoding='utf-8')  # window 2
+            return value
+        with patch.object(safe_apply, 'review_content_hash', side_effect=last_check_then_swap):
+            code, output = self.launch_late()
+        self.assertEqual(code, 0, output)
+        # the arguments come from the snapshot that was checked: base A, never production B
+        self.assertEqual(self.platform_bases('/UpdateDBCfg'), [a_path])
+        self.assertNotIn(str(self.root / 'other-base'), '\n'.join(self.stages()))
+
+    def test_profile_swapped_during_preparation_stops_before_the_load(self):
+        self._repo_profile()
+        swapped = self.profile_b()
+
+        def guard_then_swap(*args, **kwargs):
+            (self.root / '.v8-project.json').write_text(swapped, encoding='utf-8')
+            return 0
+        import safe_repository
+        out = io.StringIO()
+        argv = ['safe_apply.py', '--task', 'TASK-DEMO', '--db', 'demo-test', '--project-root', str(self.root)]
+        self.apply_review()
+        report = self.root / 'specs/TASK-DEMO/06_change_report.md'
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text('## Изменённые файлы\n- ' + test_apply_batch.PLAN + '\n', encoding='utf-8')
+        with patch.object(sys, 'argv', argv), patch.object(safe_apply, 'run_guard', side_effect=guard_then_swap), \
+             patch.object(safe_repository, 'before_apply', return_value=None), \
+             redirect_stdout(out), redirect_stderr(out):
+            code = safe_apply.main()
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn('профиль базы изменился во время подготовки apply', out.getvalue())
+        self.assertEqual(self.stages(), [])                              # the infobase was not touched
+        self.assertFalse(self.journal_file().exists())
+
     # --- masking of the persistent runner.log ---------------------------------------------------
     def assert_log_masked(self, values):
         stage = self.update_stage()

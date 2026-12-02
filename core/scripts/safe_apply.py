@@ -83,29 +83,63 @@ def find_skills_dir(root: Path) -> Path:
 
 
 def load_db_config(db_id: str, project_root: Path = None) -> dict:
+    return load_db_snapshot(db_id, project_root)[0]
+
+
+def load_db_snapshot(db_id: str, project_root: Path = None):
+    """ONE read of .v8-project.json: (database record with the resolved platform path, digest of
+    that same read). The digest binds the run to the profile it was admitted with."""
     root = project_root or ROOT
     cfg_path = root / ".v8-project.json"
     if not cfg_path.exists():
         print(f"ERROR: .v8-project.json не найден: {cfg_path}", file=sys.stderr)
-        return {}
+        return {}, ""
     try:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig", errors="replace"))
     except Exception as e:
         print(f"ERROR: .v8-project.json не читается: {redact(str(e))}", file=sys.stderr)
-        return {}
+        return {}, ""
     dbs = cfg.get("databases") or []
     matches = [d for d in dbs if isinstance(d, dict) and d.get("id") == db_id]
     if not matches:
         print(f"ERROR: база '{db_id}' не найдена в реестре", file=sys.stderr)
-        return {}
-    db = matches[0]
+        return {}, ""
     try:
-        # one choice for the whole apply: load-xml and update get the same -V8Path
-        db["__v8path"], db["__v8path_source"] = resolve_v8path(cfg, db)
+        digest = profile_digest(cfg, db_id)
+        db = snapshot_db(cfg, db_id)
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
-        return {}
+        return {}, ""
+    return db, digest
+
+
+def profile_digest(cfg: dict, db_id: str) -> str:
+    """Digest of every admission fact of ONE parsed profile: the whole database record as stored
+    (environment, allow_apply, connection, credential NAMES, platform, limits, repository) plus
+    workspace environment/v8path. No secret values: the profile holds only variable names."""
+    import hashlib
+    entries = [d for d in (cfg.get("databases") or []) if isinstance(d, dict) and d.get("id") == db_id]
+    if len(entries) != 1:
+        raise ValueError(f"база '{db_id}' не найдена в реестре однозначно")
+    data = {"database": entries[0], "environment": cfg.get("environment"), "v8path": cfg.get("v8path")}
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def snapshot_db(cfg: dict, db_id: str) -> dict:
+    """The database record of this parsed profile (a copy) with the platform path resolved from
+    the same profile: load-xml and update get the same -V8Path."""
+    import copy
+    entries = [d for d in (cfg.get("databases") or []) if isinstance(d, dict) and d.get("id") == db_id]
+    if len(entries) != 1:
+        raise ValueError(f"база '{db_id}' не найдена в реестре однозначно")
+    db = copy.deepcopy(entries[0])
+    db["__v8path"], db["__v8path_source"] = resolve_v8path(cfg, db)
     return db
+
+
+def read_profile_snapshot(root: Path):
+    """The parsed .v8-project.json from ONE read (the runner checks and builds from it)."""
+    return json.loads((root / ".v8-project.json").read_text(encoding="utf-8-sig"))
 
 
 def read_change_report_files(specs_dir: Path, task: str, config_src: str = "",
@@ -525,37 +559,26 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def admission_digest(root: Path, db_id: str) -> str:
-    """Every fact of the profile the apply was admitted with: the whole database record as stored
-    (environment, allow_apply, connection, credential names, platform, limits, repository) plus
-    the workspace-level environment and v8path. Any change after the request stops the launch."""
-    cfg = json.loads((root / ".v8-project.json").read_text(encoding="utf-8-sig"))
-    entries = [d for d in (cfg.get("databases") or []) if isinstance(d, dict) and d.get("id") == db_id]
-    if len(entries) != 1:
-        raise ValueError(f"база '{db_id}' не найдена в реестре однозначно")
-    data = {"database": entries[0], "environment": cfg.get("environment"), "v8path": cfg.get("v8path")}
-    return _sha256_text(json.dumps(data, ensure_ascii=False, sort_keys=True))
-
-
-def admission_problem(root: Path, task: str, db_id: str, run: dict, stage: dict) -> str:
-    """Re-check, right before the deferred UpdateDBCfg, what admitted the apply: the environment
-    policy of the guard (production refused, server bases need allow_apply, credential model,
-    no extension), the unchanged profile record and the reviewed content. '' when admitted."""
+def admission_problem(root: Path, task: str, db_id: str, run: dict, stage: dict, cfg: dict) -> str:
+    """Re-check, right before the deferred UpdateDBCfg, on ONE parsed profile snapshot `cfg` (the
+    same snapshot the launch arguments are then built from): the binding to the profile admitted
+    for the load, the environment policy of the guard (production refused, server bases need
+    allow_apply, credential model, no extension) and the review. '' when admitted."""
+    binding = (run.get("scope") or {}).get("profile_binding")
     try:
-        cfg = json.loads((root / ".v8-project.json").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as exc:
-        return f"реестр баз не читается: {exc}"
+        current = profile_digest(cfg, db_id)
+    except ValueError as exc:
+        return str(exc)
     import applier_guard
     guard = applier_guard.Guard(config=root / ".v8-project.json", specs_dir=root / "specs",
                                 control_dir=root / "pilot-control", project_root=root)
     guard.check_environment(cfg, db_id)
     if guard.failures:
         return "допуск базы: " + "; ".join(guard.failures)
-    try:
-        if admission_digest(root, db_id) != stage.get("admission_digest"):
-            return "профиль базы изменился после запроса обновления"
-    except (OSError, ValueError) as exc:
-        return str(exc)
+    if not binding or stage.get("admission_digest") != binding:
+        return "запрос обновления не привязан к профилю, допущенному для загрузки"
+    if current != binding:
+        return "профиль базы изменился после загрузки (привязка прогона не совпадает)"
     review_path = root / "pilot-control" / task / "review.md"
     try:
         verdict = str(applier_guard._parse_yaml_block(review_path.read_text(encoding="utf-8-sig"))
@@ -770,7 +793,9 @@ def request_update(journal, root: Path, task: str, db: dict, plan_files: list):
              "request_id": uuid.uuid4().hex, "timeout_seconds": update_timeout_seconds(db),
              "launch_deadline": (datetime.now(timezone.utc) + timedelta(seconds=UPDATE_LAUNCH_GRACE_SECONDS)).isoformat(),
              "runner_dir": str(run_dir.relative_to(root)).replace("\\", "/"),
-             "plan_files": list(plan_files), "admission_digest": admission_digest(root, db["id"]),
+             "plan_files": list(plan_files),
+             # inherited from the run (fixed before the load), never re-read from the profile here
+             "admission_digest": journal.run["scope"]["profile_binding"],
              "token_sha256": _sha256_text(token)}
     journal.run["stages"].append(stage)
     journal.stage = stage
@@ -864,9 +889,23 @@ def _run_update_claimed(root: Path, task: str, db_id: str, run_id: str, run_dir:
         elif datetime.now(timezone.utc) > datetime.fromisoformat(stage["launch_deadline"]):
             reason = "launch deadline passed"
         else:
-            # the facts that admitted this apply, re-checked now: the update starts only if they hold
-            reason = admission_problem(root, task, db_id, run, stage)
-            db = {} if reason else load_db_config(db_id, root)
+            # ONE read of the profile: the binding and the admission are checked on it, and the
+            # launch arguments are built from it (no second read between check and launch)
+            db = {}
+            try:
+                cfg = read_profile_snapshot(root)
+            except (OSError, ValueError) as exc:
+                cfg, reason = None, f"реестр баз не читается: {exc}"
+            if cfg is not None:
+                reason = admission_problem(root, task, db_id, run, stage, cfg)
+                if not reason:
+                    try:
+                        db = snapshot_db(cfg, db_id)
+                    except ValueError as exc:
+                        reason = str(exc)
+                    if not reason and isinstance(sys.stdout, MaskedLog):
+                        sys.stdout.secrets = sorted(set(sys.stdout.secrets) | set(credential_values(db)),
+                                                    key=len, reverse=True)
             try:
                 if not reason and (not db or db.get("configSrc") is None):
                     reason = "database profile unavailable"
@@ -1745,7 +1784,7 @@ def _main(held: list) -> int:
 
     # 1. Найти базу и configSrc
     project_root_path = Path(project_root).resolve() if project_root else ROOT
-    db = load_db_config(db_id, project_root_path)
+    db, admitted_profile = load_db_snapshot(db_id, project_root_path)
     if not db:
         return 2
     if not isinstance(db.get("repository", {}), dict):
@@ -1935,6 +1974,11 @@ def _main(held: list) -> int:
         except (ValueError, OSError) as exc:
             print(f"ERROR repository profile for load: {redact(str(exc))}", file=sys.stderr)
             return 2
+        if any((repo_db.get("repository") or {}).get(k) != (db.get("repository") or {}).get(k)
+               for k in ("path", "username_env", "password_env", "credential_source")):
+            print("ERROR: профиль хранилища для загрузки отличается от допущенного профиля базы; "
+                  "загрузка не запускалась", file=sys.stderr)
+            return 2
         ps_args_load += repository_load_args(repo_db["repository"])
     # the platform reads the reviewed bytes, never the live configSrc
     try:
@@ -1944,6 +1988,19 @@ def _main(held: list) -> int:
         return 2
     ps_args_load = snapshot_config_dir(ps_args_load, snapshot_dir)
     scope["load_snapshot"] = str(snapshot_dir.relative_to(project_root_path)).replace("\\", "/")
+    # binding to the admitted profile, fixed BEFORE the first change of the infobase: the profile
+    # read at the start (guard, arguments) must still be the profile on disk now; the update
+    # request inherits this binding and the runner launches only on a profile equal to it
+    try:
+        current_profile = profile_digest(read_profile_snapshot(project_root_path), db_id)
+    except (OSError, ValueError) as exc:
+        current_profile = f"unreadable: {exc}"
+    if not admitted_profile or current_profile != admitted_profile:
+        remove_load_snapshot(project_root_path, scope["load_snapshot"])
+        print("ERROR: профиль базы изменился во время подготовки apply (после проверки допуска); "
+              "загрузка не запускалась — повторите apply", file=sys.stderr)
+        return 2
+    scope["profile_binding"] = admitted_profile
     try:
         journal.begin_run(scope)
         if baseline_confirmation:
