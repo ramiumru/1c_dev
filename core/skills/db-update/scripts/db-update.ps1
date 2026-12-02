@@ -120,8 +120,13 @@ function Get-ExitAnnotation {
 }
 
 # HARNESS_STAGE_PROTOCOL: 1
+# HARNESS_UPDATE_FINISH_SIGNAL: 1
 # Stage protocol with safe_apply: "ack" first (this skill speaks the protocol; any exit before
-# "platform-started" is an explicit refusal before launch), "platform-started" right before 1cv8/ibcmd.
+# "platform-started" is an explicit refusal before launch), "platform-started" right before 1cv8/ibcmd,
+# "platform-finished" only after the platform process returned (Start-Process -Wait / WaitForExit).
+# The verdict stays the exit code below (Designer: process code, /DumpResult, repository
+# connection lines in /Out; ibcmd: its exit code). Without "platform-finished" safe_apply never
+# records success: the PowerShell may have ended while UpdateDBCfg still runs.
 if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'ack') }
 
 # --- Resolve V8Path ---
@@ -246,6 +251,8 @@ try {
         # Harness stage protocol: the platform is launched now
         if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }
         $__ib = Invoke-IbcmdProcess $V8Path $arguments
+        # ibcmd returned from WaitForExit: the platform process has ended
+        if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-finished') }
         $output = $__ib.Output
         $exitCode = $__ib.ExitCode
         if ($exitCode -eq 0) {
@@ -303,6 +310,8 @@ try {
     if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }
     $process = Start-Process -FilePath $V8Path -ArgumentList $arguments -NoNewWindow -Wait -PassThru
     $exitCode = $process.ExitCode
+    # Start-Process -Wait returned: the Designer process has ended (verdict follows below)
+    if ($env:HARNESS_STAGE_MARKER) { [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-finished') }
 
     $logContent = $null
     if (Test-Path $outFile) {

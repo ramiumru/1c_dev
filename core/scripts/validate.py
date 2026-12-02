@@ -114,6 +114,7 @@ REQUIRED_FILES_SOURCE = [
     "core/scripts/platform_path.py",
     "core/scripts/test_v8path.py",
     "core/scripts/test_apply_batch.py",
+    "core/scripts/test_update_detached.py",
     "core/scripts/test_confirm_applied.py",
     "core/scripts/operator_confirm.py",
     "core/scripts/test_operator_confirm.py",
@@ -187,6 +188,7 @@ REQUIRED_FILES_INSTALLED = [
     "scripts/platform_path.py",
     "scripts/test_v8path.py",
     "scripts/test_apply_batch.py",
+    "scripts/test_update_detached.py",
     "scripts/test_confirm_applied.py",
     "scripts/operator_confirm.py",
     "scripts/test_operator_confirm.py",
@@ -895,7 +897,7 @@ CODEX_ADAPTER_TIMEOUT = 360
 
 # Тяжёлые регрессионные наборы, которые вызывающая проверка может пропустить через
 # --skip-suite, если сама доказала, что тот же набор уже прогнан на тех же байтах.
-SKIPPABLE_SUITES = ("apply-batch", "confirm-applied", "review-binding", "repository")
+SKIPPABLE_SUITES = ("apply-batch", "confirm-applied", "review-binding", "repository", "update-detached")
 
 
 def _timeout_tail(exc: subprocess.TimeoutExpired, limit: int = 3000) -> str:
@@ -978,6 +980,19 @@ def check_apply_batch_regressions(rep: Report) -> None:
         rep.ok("apply-batch: repository connection line blocks update; stage timeout journaled as unknown")
     else:
         rep.error(f"apply-batch: {result.stdout[-1000:]} {result.stderr[-3000:]}")
+
+
+def check_update_detached_regressions(rep: Report) -> None:
+    scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
+    result = subprocess.run([sys.executable, str(scripts / "test_update_detached.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    tail = (result.stdout + result.stderr)[-3000:]
+    if result.returncode != 0:
+        rep.error(f"update-detached: {tail}")
+    elif "OK (skipped" in tail:
+        rep.warn(f"update-detached: тесты пропущены — {tail.strip().splitlines()[-1]}")
+    else:
+        rep.ok("update-detached: UpdateDBCfg survives the shell, outcome journaled in its run, single launch, status launches nothing")
 
 
 def check_confirm_applied_regressions(rep: Report) -> None:
@@ -3860,6 +3875,7 @@ def main() -> int:
     check_guard_hardening_regressions(rep)
     check_v8path_regressions(rep)
     suite("apply-batch", check_apply_batch_regressions)
+    suite("update-detached", check_update_detached_regressions)
     suite("confirm-applied", check_confirm_applied_regressions)
     check_operator_steps(rep)
     suite("review-binding", check_review_binding_regressions)

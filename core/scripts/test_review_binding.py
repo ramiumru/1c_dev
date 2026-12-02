@@ -25,6 +25,7 @@ from test_confirm_applied import PLAN, SRC, TASK, OBJECTS  # noqa: E402
 import repository_support  # noqa: E402
 import review_fingerprint  # noqa: E402
 import safe_apply  # noqa: E402
+import test_apply_batch  # noqa: E402
 
 EXTRA = SRC + '/CommonModules/Other/Ext/Module.bsl'
 
@@ -427,7 +428,8 @@ class SnapshotLifecycle(ReviewBindingFollowUp):
         self.assertEqual(self.journal_run()['load_snapshot_state'], 'removed: not started (shell budget)')
 
     def test_confirm_applied_after_an_update_timeout_loads_nothing(self):
-        with patch.object(safe_apply, 'stage_timeout_seconds', return_value=3):
+        with patch.object(safe_apply, 'stage_timeout_seconds', return_value=3), \
+             test_apply_batch.lose_update_runner():
             code, out = self.apply_real_guard(update='hang_applied', hang_seconds='5')
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, out)
         self.assertEqual(self.journal_run()['load_snapshot_state'], 'removed: load succeeded')

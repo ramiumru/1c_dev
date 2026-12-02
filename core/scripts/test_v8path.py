@@ -28,6 +28,7 @@ FAKE_SKILL = r'''param(
   [string]$Mode, [string]$Files, [string]$Extension, [string]$OutputFile)
 # HARNESS_STAGE_PROTOCOL: 1
 # HARNESS_LOAD_FINISH_SIGNAL: 1
+# HARNESS_UPDATE_FINISH_SIGNAL: 1
 if ($env:HARNESS_STAGE_MARKER) { [IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'ack') }
 $name = Split-Path -Leaf $PSCommandPath
 if ($env:HARNESS_STAGE_MARKER) { [IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }

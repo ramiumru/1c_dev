@@ -46,8 +46,9 @@ stage = 'load' if '/LoadConfigFromFiles' in args else 'update' if '/UpdateDBCfg'
 mode = os.environ.get('FAKE_V8_' + stage.upper(), 'ok')
 if mode == 'hang':
     time.sleep(30)
+time.sleep(float(os.environ.get('FAKE_V8_' + stage.upper() + '_SLEEP', '0')))
 lines = {'ok': [], 'repo_conn': ['Соединение с хранилищем конфигурации не установлено'],
-         'nodump': [], 'hang': []}[mode]
+         'nodump': [], 'hang': [], 'error': ['Ошибка обновления конфигурации базы данных']}[mode]
 if mode == 'repo_conn' and '/ConfigurationRepositoryF' in args:
     secret = next(a.removeprefix('/ConfigurationRepositoryP') for a in args
                   if a.startswith('/ConfigurationRepositoryP'))
@@ -55,9 +56,39 @@ if mode == 'repo_conn' and '/ConfigurationRepositoryF' in args:
 if val('/Out'):
     pathlib.Path(val('/Out')).write_text('\n'.join(lines), encoding='utf-8-sig')
 if val('/DumpResult') and mode != 'nodump':
-    pathlib.Path(val('/DumpResult')).write_text('0', encoding='utf-8')
-sys.exit(0)
+    pathlib.Path(val('/DumpResult')).write_text('1' if mode == 'error' else '0', encoding='utf-8')
+pathlib.Path(os.environ['FAKE_V8_CAPTURE'] + '.done').open('a', encoding='utf-8').write(stage + '\n')
+sys.exit(1 if mode == 'error' else 0)
 '''
+
+
+def inline_update_runner():
+    """Run the update runner in this process (for tests whose stage doubles patch run_skill)."""
+    return patch.object(safe_apply, '_spawn_update_runner',
+                        side_effect=lambda root, task, db, run_id: safe_apply.run_update_job(root, task, db, run_id))
+
+
+def lose_update_runner(seconds=60):
+    """The pilot case: the real detached runner launches UpdateDBCfg and is then lost (killed);
+    PowerShell and the platform run on as orphans and may still finish."""
+    import signal as _signal
+    import time as _time
+    real = safe_apply._spawn_update_runner
+
+    def spawn(root, task, db_id, run_id):
+        real(root, task, db_id, run_id)
+        run_dir = safe_apply.update_run_dir(Path(root), task, run_id)
+        end = _time.monotonic() + seconds
+        while _time.monotonic() < end:
+            marker = run_dir / 'stage.marker'
+            if marker.exists() and marker.read_text(encoding='utf-8-sig').strip() in ('platform-started', 'platform-finished'):
+                break
+            _time.sleep(0.1)
+        else:
+            raise AssertionError('update runner did not launch the platform')
+        _time.sleep(0.3)  # the platform process is running
+        os.kill(json.loads((run_dir / 'runner.claim').read_text(encoding='utf-8'))['pid'], _signal.SIGKILL)
+    return patch.object(safe_apply, '_spawn_update_runner', side_effect=spawn)
 
 
 def _clock(*values):
@@ -319,11 +350,11 @@ class ApplyBatchTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
 
     def test_shell_budget_exhausted_after_load_blocks_until_resolved(self):
-        # readings: call start, apply lock, load budget, update budget
-        with patch.object(safe_apply.time, 'monotonic', side_effect=_clock(0.0, 0.0, 10.0, 500.0)):
+        # readings: call start, apply lock, load budget, update request (no room even to request it)
+        with patch.object(safe_apply.time, 'monotonic', side_effect=_clock(0.0, 0.0, 10.0, 545.0)):
             code, output = self.apply(extra=('--shell-budget-seconds', '570'))
         self.assertEqual(code, safe_apply.BUDGET_EXIT, output)
-        self.assertIn("этап 'db-update' НЕ запущен", output)
+        self.assertIn("обновление БД НЕ запускалось", output)
         self.assertEqual(len(self.stages()), 1)
         code, output = self.apply()
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
@@ -339,6 +370,10 @@ class ApplyBatchTests(unittest.TestCase):
             code, output = self.apply(extra=('--shell-budget-seconds', '200'))
         self.assertEqual(code, 0, output)
         self.assertTrue(all(60 <= t <= 180 for t in seen), seen)
+        # the update is not bounded by the shell budget: its own limit is journaled
+        update = self.journal()['runs'][-1]['stages'][-1]
+        self.assertEqual((update['name'], update['outcome'], update['timeout_seconds']),
+                         ('db-update', 'succeeded', safe_apply.DEFAULT_UPDATE_TIMEOUT_SECONDS))
 
     # --- review of b49ae4b ---------------------------------------------------------------------
     def test_unknown_outcome_of_task_a_blocks_task_b_on_same_database(self):

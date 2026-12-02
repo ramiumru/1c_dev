@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import repository_support as support
+import test_apply_batch
 import safe_repository as runner
 
 # --existing-change is an operator step (operator_confirm.py); library calls carry its record
@@ -918,12 +919,15 @@ class PowerShellRepositoryTests(unittest.TestCase):
     def _safe_apply(self, mode, plan_file=None):
         import safe_apply
         self._plan(plan_file)
+        update = self.root / '.agents/skills/db-update/scripts/db-update.ps1'  # checked before the load
+        update.parent.mkdir(parents=True, exist_ok=True)
+        update.write_text('# HARNESS_STAGE_PROTOCOL: 1\n# HARNESS_UPDATE_FINISH_SIGNAL: 1\n', encoding='utf-8')
         loaded = []
         argv = ['safe_apply.py', '--task', self.task, '--db', 'test', '--project-root', str(self.root)]
         with patch.dict(os.environ, {'REPO_FAKE_MODE': mode}), patch.object(sys, 'argv', argv), \
              patch.object(safe_apply, 'run_guard', return_value=0), \
              patch.object(safe_apply, 'run_skill', side_effect=lambda name, *a: loaded.append(name) or 0), \
-             patch.object(support, 'record_apply', return_value=None):
+             patch.object(support, 'record_apply', return_value=None), test_apply_batch.inline_update_runner():
             code = safe_apply.main()
         return code, loaded
 
