@@ -78,8 +78,14 @@ def refresh_repository_credentials(repo):
                 os.environ.pop(name, None)
 
 
-def profile(root, db_id, operation):
-    config = read_json(Path(root) / '.v8-project.json')
+def profile(root, db_id, operation, config=None):
+    """Validated repository profile. `config`: an already-read parsed .v8-project.json (the
+    snapshot safe_apply admitted); None reads the live registry (standalone commands)."""
+    if config is None:
+        config = read_json(Path(root) / '.v8-project.json')
+    else:
+        import copy
+        config = copy.deepcopy(config)
     if not isinstance(config, dict) or not isinstance(config.get('databases'), list):
         raise ValueError('repository: invalid database registry')
     dbs = [d for d in config['databases'] if isinstance(d, dict) and d.get('id') == db_id]

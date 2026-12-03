@@ -553,10 +553,126 @@ class LoadFinishProof(SnapshotLifecycle):
         self.assertEqual(self.loads(), loads)
 
 
+REPO_OPS_STUB = r'''
+import json, os, pathlib, sys
+args = sys.argv[1:]
+def val(key):
+    return args[args.index(key) + 1] if key in args else None
+pathlib.Path(os.environ['REPO_OPS_CAPTURE']).open('a', encoding='utf-8').write(json.dumps(args) + '\n')
+log = pathlib.Path(val('-LogDirectory'))
+log.mkdir(parents=True, exist_ok=True)
+objects = [o for o in (val('-Objects') or '').split(',') if o]
+(log / 'result.json').write_text(json.dumps({
+    'platform_started': True, 'platform_exit': 0, 'effective_exit': 0, 'dump_result': 0,
+    'locked': objects, 'unrecognized_count': 0}), encoding='utf-8')
+sys.exit(0)
+'''
+
+
+class ProfileBindingBeforeLoad(base.ConfirmAppliedTests):
+    recapture = ReviewBinding.recapture
+
+    """Review of ba50f0a: guard, lock-refresh, repository connection and load arguments must all
+    come from ONE profile snapshot. Profile B is another infobase (and repository)."""
+
+    def profile_b(self, **changes):
+        cfg = json.loads((self.root / '.v8-project.json').read_text(encoding='utf-8'))
+        db = cfg['databases'][0]
+        db['path'] = str(self.root / 'other-base')
+        if 'repository' in db:
+            db['repository']['path'] = 'http://repo.invalid/other_repo'
+        db.update(changes)
+        return json.dumps(cfg)
+
+    def put(self, text):
+        (self.root / '.v8-project.json').write_text(text, encoding='utf-8')
+
+    def platform_bases(self):
+        import ast
+        return [c[c.index('/F') + 1] for c in map(ast.literal_eval, self.calls()) if '/F' in c]
+
+    def test_guard_sees_b_then_a_returns_guard_checks_the_admitted_a(self):
+        """A (production) -> B (test) during the guard -> A again: nothing may reach A."""
+        import safe_repository
+        self.db.pop('repository')
+        self.db.update(environment='production', backup_mode='external')
+        self._save_profile()
+        a_text = (self.root / '.v8-project.json').read_text(encoding='utf-8')
+        b_text = self.profile_b(environment='test')
+        real = safe_apply.run_guard
+        seen = []
+
+        def guard_during_swap(*args, **kwargs):
+            self.put(b_text)                        # the live registry shows B while the guard runs
+            try:
+                seen.append(kwargs.get('config_path'))
+                return real(*args, **kwargs)
+            finally:
+                self.put(a_text)                    # ... and A is back before the load
+        with patch.object(safe_apply, 'run_guard', side_effect=guard_during_swap), \
+             patch.object(safe_repository, 'before_apply', return_value=None):
+            code, out = self.run_safe_apply(guard=None)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn('production', out)            # the guard judged A, the profile of the arguments
+        self.assertEqual(self.calls(), [])          # no load into A, no operation for B
+        self.assertNotEqual(seen, [None])           # the guard got the admitted snapshot, not the live file
+        self.assertFalse(any((self.root / 'logs' / 'apply-profiles').glob('*.json')))
+
+    def test_profile_swapped_while_refresh_is_prepared_refresh_uses_a_and_load_stops(self):
+        import safe_repository
+        self.db['backup_mode'] = 'external'
+        self._save_profile()
+        self.recapture()
+        a_path, b_text = str(self.ib), self.profile_b()
+        skill = self.root / '.kilo/skills/1c-repository-manage/scripts/repo-ops.ps1'
+        skill.parent.mkdir(parents=True)
+        skill.write_text('# replaced by REPO_OPS_STUB in this test\n', encoding='utf-8')
+        stub = self.root / 'repo_ops_stub.py'
+        stub.write_text(REPO_OPS_STUB, encoding='utf-8')
+        capture = self.root / 'repo-ops-calls.txt'
+        real_objects, real_command = safe_repository.required_objects, safe_repository._runner_command
+
+        def objects_then_swap(*args, **kwargs):
+            value = real_objects(*args, **kwargs)
+            self.put(b_text)                        # the profile changes while the refresh is prepared
+            return value
+
+        def stub_command(*args, **kwargs):
+            command = real_command(*args, **kwargs)  # the repo-ops arguments safe_repository built
+            return [sys.executable, str(stub)] + command[command.index('-File') + 2:]
+        with patch.dict('os.environ', {'REPO_OPS_CAPTURE': str(capture)}), \
+             patch.object(safe_repository, 'required_objects', side_effect=objects_then_swap), \
+             patch.object(safe_repository, '_runner_command', side_effect=stub_command):
+            code, out = self.run_safe_apply(guard=None)
+        refresh = [json.loads(line) for line in (capture.read_text(encoding='utf-8').splitlines() if capture.exists() else [])]
+        self.assertEqual(len(refresh), 1, out)
+        args = refresh[0]
+        self.assertEqual(args[args.index('-Operation') + 1], 'lock')
+        self.assertEqual(args[args.index('-InfoBasePath') + 1], a_path)          # refresh on A ...
+        self.assertEqual(args[args.index('-RepositoryPath') + 1], 'http://repo.invalid/demo_repo')
+        self.assertNotIn('other', ' '.join(args))                                # ... nothing of B
+        self.assertEqual(code, 2, out)                                            # the live profile is B now
+        self.assertIn('профиль базы изменился во время подготовки apply', out)
+        self.assertEqual(self.calls(), [])                                        # no load at all
+        self.assertFalse(safe_apply.journal_path(self.root, TASK, 'demo-test').exists())
+
+    def test_standalone_repository_command_still_reads_the_live_registry(self):
+        import safe_repository
+        seen = []
+        real = repository_support.profile
+
+        def spy(root, db_id, operation, config=None):
+            seen.append(config)
+            return real(root, db_id, operation, config=config)
+        with patch.object(safe_repository, 'profile', side_effect=spy):
+            safe_repository.execute(self.root, 'demo-test', 'status', '', TASK, dry_run=True)
+        self.assertEqual(seen, [None])
+
+
 def load_tests(loader, tests, pattern):
     """Only the tests defined here; the fixture's own tests run in test_confirm_applied."""
     suite = unittest.TestSuite()
-    for cls in (ReviewBinding, ReviewBindingFollowUp, SnapshotLifecycle, LoadFinishProof):
+    for cls in (ReviewBinding, ReviewBindingFollowUp, SnapshotLifecycle, LoadFinishProof, ProfileBindingBeforeLoad):
         for name in sorted(vars(cls)):
             if name.startswith('test_'):
                 suite.addTest(cls(name))

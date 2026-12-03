@@ -86,31 +86,53 @@ def load_db_config(db_id: str, project_root: Path = None) -> dict:
     return load_db_snapshot(db_id, project_root)[0]
 
 
+class ProfileSnapshot:
+    """ONE read of .v8-project.json for the whole pre-load route: the exact bytes (handed to
+    applier_guard as its --config), the parsed profile (handed to the repository lock-refresh and
+    to the load arguments) and its digest (the run's profile_binding)."""
+
+    def __init__(self, raw: bytes, cfg: dict, digest: str):
+        self.raw, self.cfg, self.digest = raw, cfg, digest
+
+
 def load_db_snapshot(db_id: str, project_root: Path = None):
     """ONE read of .v8-project.json: (database record with the resolved platform path, digest of
-    that same read). The digest binds the run to the profile it was admitted with."""
+    that same read, ProfileSnapshot of that read). The digest binds the run to the profile it was
+    admitted with; every pre-load step that starts the platform builds from the snapshot."""
     root = project_root or ROOT
     cfg_path = root / ".v8-project.json"
     if not cfg_path.exists():
         print(f"ERROR: .v8-project.json не найден: {cfg_path}", file=sys.stderr)
-        return {}, ""
+        return {}, "", None
     try:
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig", errors="replace"))
+        raw = cfg_path.read_bytes()
+        cfg = json.loads(raw.decode("utf-8-sig", errors="replace"))
     except Exception as e:
         print(f"ERROR: .v8-project.json не читается: {redact(str(e))}", file=sys.stderr)
-        return {}, ""
+        return {}, "", None
     dbs = cfg.get("databases") or []
     matches = [d for d in dbs if isinstance(d, dict) and d.get("id") == db_id]
     if not matches:
         print(f"ERROR: база '{db_id}' не найдена в реестре", file=sys.stderr)
-        return {}, ""
+        return {}, "", None
     try:
         digest = profile_digest(cfg, db_id)
         db = snapshot_db(cfg, db_id)
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
-        return {}, ""
-    return db, digest
+        return {}, "", None
+    return db, digest, ProfileSnapshot(raw, cfg, digest)
+
+
+def write_guard_profile(root: Path, snapshot: "ProfileSnapshot") -> Path:
+    """The exact bytes of the admitted profile for applier_guard --config (no secret values:
+    the profile holds variable names only). Removed right after the guard."""
+    import uuid
+    folder = root / "logs" / "apply-profiles"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{uuid.uuid4().hex}.json"
+    path.write_bytes(snapshot.raw)
+    return path
 
 
 def profile_digest(cfg: dict, db_id: str) -> str:
@@ -224,7 +246,7 @@ def repository_load_args(repo: dict) -> list[str]:
 
 
 def run_guard(task: str, db: str, config_src: str, files_rel: list[str], project_root: str,
-              baseline: str = "unknown", op: str = "load-xml") -> int:
+              baseline: str = "unknown", op: str = "load-xml", config_path: Path = None) -> int:
     """Запустить applier_guard.py для load-xml Partial."""
     guard = ROOT / "scripts" / "applier_guard.py"
     if not guard.exists():
@@ -239,7 +261,7 @@ def run_guard(task: str, db: str, config_src: str, files_rel: list[str], project
         "--baseline", baseline,
         "--specs-dir", str(root_path / "specs"),
         "--control-dir", str(root_path / "pilot-control"),
-        "--config", str(root_path / ".v8-project.json"),
+        "--config", str(config_path or root_path / ".v8-project.json"),
     ]
     if project_root:
         cmd += ["--project-root", project_root]
@@ -1784,7 +1806,7 @@ def _main(held: list) -> int:
 
     # 1. Найти базу и configSrc
     project_root_path = Path(project_root).resolve() if project_root else ROOT
-    db, admitted_profile = load_db_snapshot(db_id, project_root_path)
+    db, admitted_profile, profile_snapshot = load_db_snapshot(db_id, project_root_path)
     if not db:
         return 2
     if not isinstance(db.get("repository", {}), dict):
@@ -1916,9 +1938,21 @@ def _main(held: list) -> int:
 
     baseline_confirmation = args.baseline_confirmation
 
-    # 5. Guard (load-xml Partial)
-    guard_exit = run_guard(task, db_id, config_src, files_rel, project_root,
-                           baseline=str(getattr(args, "baseline", "unknown")))
+    # 5. Guard (load-xml Partial) — on the exact bytes of the profile read at the start: the guard
+    # admits the same profile the lock-refresh, the repository connection and the load use
+    try:
+        guard_profile = write_guard_profile(project_root_path, profile_snapshot)
+    except OSError as exc:
+        print(f"ERROR: снимок профиля для guard не записан: {exc}", file=sys.stderr)
+        return 2
+    try:
+        guard_exit = run_guard(task, db_id, config_src, files_rel, project_root,
+                               baseline=str(getattr(args, "baseline", "unknown")), config_path=guard_profile)
+    finally:
+        try:
+            guard_profile.unlink()
+        except OSError:
+            pass
     if guard_exit != 0:
         return 1
 
@@ -1934,7 +1968,8 @@ def _main(held: list) -> int:
     if db.get("repository", {}).get("enabled"):
         from safe_repository import before_apply
         try:
-            before_apply(project_root_path, db_id, task, plan_files, config_src, args.dry_run)
+            before_apply(project_root_path, db_id, task, plan_files, config_src, args.dry_run,
+                         config=profile_snapshot.cfg)
         except (ValueError, OSError) as exc:
             print(f"ERROR repository preflight: {exc}", file=sys.stderr)
             return 1
@@ -1968,7 +2003,7 @@ def _main(held: list) -> int:
         # refreshed into this process by profile()). Values never appear in arguments or output.
         try:
             from repository_support import profile as repository_profile
-            repo_db = repository_profile(project_root_path, db_id, "lock")
+            repo_db = repository_profile(project_root_path, db_id, "lock", config=profile_snapshot.cfg)
             scope = dict(run_scope(project_root_path, task, repo_db, config_src, plan_files, file_hashes=snap_raw),
                          review_content_hash=reviewed_hash)
         except (ValueError, OSError) as exc:
