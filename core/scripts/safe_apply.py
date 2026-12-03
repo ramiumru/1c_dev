@@ -83,29 +83,85 @@ def find_skills_dir(root: Path) -> Path:
 
 
 def load_db_config(db_id: str, project_root: Path = None) -> dict:
+    return load_db_snapshot(db_id, project_root)[0]
+
+
+class ProfileSnapshot:
+    """ONE read of .v8-project.json for the whole pre-load route: the exact bytes (handed to
+    applier_guard as its --config), the parsed profile (handed to the repository lock-refresh and
+    to the load arguments) and its digest (the run's profile_binding)."""
+
+    def __init__(self, raw: bytes, cfg: dict, digest: str):
+        self.raw, self.cfg, self.digest = raw, cfg, digest
+
+
+def load_db_snapshot(db_id: str, project_root: Path = None):
+    """ONE read of .v8-project.json: (database record with the resolved platform path, digest of
+    that same read, ProfileSnapshot of that read). The digest binds the run to the profile it was
+    admitted with; every pre-load step that starts the platform builds from the snapshot."""
     root = project_root or ROOT
     cfg_path = root / ".v8-project.json"
     if not cfg_path.exists():
         print(f"ERROR: .v8-project.json не найден: {cfg_path}", file=sys.stderr)
-        return {}
+        return {}, "", None
     try:
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig", errors="replace"))
+        raw = cfg_path.read_bytes()
+        cfg = json.loads(raw.decode("utf-8-sig", errors="replace"))
     except Exception as e:
         print(f"ERROR: .v8-project.json не читается: {redact(str(e))}", file=sys.stderr)
-        return {}
+        return {}, "", None
     dbs = cfg.get("databases") or []
     matches = [d for d in dbs if isinstance(d, dict) and d.get("id") == db_id]
     if not matches:
         print(f"ERROR: база '{db_id}' не найдена в реестре", file=sys.stderr)
-        return {}
-    db = matches[0]
+        return {}, "", None
     try:
-        # one choice for the whole apply: load-xml and update get the same -V8Path
-        db["__v8path"], db["__v8path_source"] = resolve_v8path(cfg, db)
+        digest = profile_digest(cfg, db_id)
+        db = snapshot_db(cfg, db_id)
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
-        return {}
+        return {}, "", None
+    return db, digest, ProfileSnapshot(raw, cfg, digest)
+
+
+def write_guard_profile(root: Path, snapshot: "ProfileSnapshot") -> Path:
+    """The exact bytes of the admitted profile for applier_guard --config (no secret values:
+    the profile holds variable names only). Removed right after the guard."""
+    import uuid
+    folder = root / "logs" / "apply-profiles"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{uuid.uuid4().hex}.json"
+    path.write_bytes(snapshot.raw)
+    return path
+
+
+def profile_digest(cfg: dict, db_id: str) -> str:
+    """Digest of every admission fact of ONE parsed profile: the whole database record as stored
+    (environment, allow_apply, connection, credential NAMES, platform, limits, repository) plus
+    workspace environment/v8path. No secret values: the profile holds only variable names."""
+    import hashlib
+    entries = [d for d in (cfg.get("databases") or []) if isinstance(d, dict) and d.get("id") == db_id]
+    if len(entries) != 1:
+        raise ValueError(f"база '{db_id}' не найдена в реестре однозначно")
+    data = {"database": entries[0], "environment": cfg.get("environment"), "v8path": cfg.get("v8path")}
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def snapshot_db(cfg: dict, db_id: str) -> dict:
+    """The database record of this parsed profile (a copy) with the platform path resolved from
+    the same profile: load-xml and update get the same -V8Path."""
+    import copy
+    entries = [d for d in (cfg.get("databases") or []) if isinstance(d, dict) and d.get("id") == db_id]
+    if len(entries) != 1:
+        raise ValueError(f"база '{db_id}' не найдена в реестре однозначно")
+    db = copy.deepcopy(entries[0])
+    db["__v8path"], db["__v8path_source"] = resolve_v8path(cfg, db)
     return db
+
+
+def read_profile_snapshot(root: Path):
+    """The parsed .v8-project.json from ONE read (the runner checks and builds from it)."""
+    return json.loads((root / ".v8-project.json").read_text(encoding="utf-8-sig"))
 
 
 def read_change_report_files(specs_dir: Path, task: str, config_src: str = "",
@@ -190,7 +246,7 @@ def repository_load_args(repo: dict) -> list[str]:
 
 
 def run_guard(task: str, db: str, config_src: str, files_rel: list[str], project_root: str,
-              baseline: str = "unknown", op: str = "load-xml") -> int:
+              baseline: str = "unknown", op: str = "load-xml", config_path: Path = None) -> int:
     """Запустить applier_guard.py для load-xml Partial."""
     guard = ROOT / "scripts" / "applier_guard.py"
     if not guard.exists():
@@ -205,7 +261,7 @@ def run_guard(task: str, db: str, config_src: str, files_rel: list[str], project
         "--baseline", baseline,
         "--specs-dir", str(root_path / "specs"),
         "--control-dir", str(root_path / "pilot-control"),
-        "--config", str(root_path / ".v8-project.json"),
+        "--config", str(config_path or root_path / ".v8-project.json"),
     ]
     if project_root:
         cmd += ["--project-root", project_root]
@@ -240,13 +296,32 @@ STAGE_PROTOCOL_TOKEN = "HARNESS_STAGE_PROTOCOL: 1"
 # ibcmd WaitForExit). "platform-started" plus a PowerShell exit does NOT prove that: a Designer may
 # outlive its shell. A load skill without this marker is refused before it runs.
 LOAD_FINISH_TOKEN = "HARNESS_LOAD_FINISH_SIGNAL: 1"
-REQUIRED_SKILL_TOKENS = {"db-load-xml": (LOAD_FINISH_TOKEN,)}
+# db-update writes "platform-finished" the same way; the detached update runner requires it.
+UPDATE_FINISH_TOKEN = "HARNESS_UPDATE_FINISH_SIGNAL: 1"
+REQUIRED_SKILL_TOKENS = {"db-load-xml": (LOAD_FINISH_TOKEN,), "db-update": (UPDATE_FINISH_TOKEN,)}
 INCOMPATIBLE_EXIT = 6
 UNRESOLVED_EXIT = 3
 OPERATOR_EXIT = 7  # a step that needs the operator's own terminal was requested by an agent
 BUDGET_EXIT = 4
 MIN_STAGE_SECONDS = 60
 BUDGET_MARGIN_SECONDS = 20  # journal writes, output and process exit after the last stage
+# --- Detached UpdateDBCfg (pilot 123125840: UpdateDBCfg ran ~95 min, the agent shell ended long
+# before, the journal kept "started"). The update runs in a runner detached from the agent shell;
+# the shell budget bounds only how long one call WAITS, the update has its own limit.
+DEFAULT_UPDATE_TIMEOUT_SECONDS = 14400  # profile: apply_update_timeout_seconds (60..86400)
+UPDATE_LAUNCH_GRACE_SECONDS = 120       # a requested update that no runner claimed by then never starts
+UPDATE_REQUEST_MIN_SECONDS = 15         # shell budget left to request the update and start its runner
+UPDATE_RUNNING_EXIT = 8                 # the update runs on; ask --apply-status
+STATUS_WAIT_LIMIT_SECONDS = 540         # one --apply-status call must fit the agent shell limit
+JOURNAL_MUTEX_WAIT_SECONDS = 30
+
+
+def update_timeout_seconds(db: dict) -> int:
+    """Limit of the detached UpdateDBCfg itself — independent of any shell budget."""
+    value = db.get("apply_update_timeout_seconds", DEFAULT_UPDATE_TIMEOUT_SECONDS)
+    if type(value) is not int or not 60 <= value <= 86400:
+        raise ValueError("apply_update_timeout_seconds must be an integer 60..86400")
+    return value
 
 
 def stage_timeout_seconds(db: dict) -> int:
@@ -341,6 +416,7 @@ LEGACY_JOURNAL = "apply-run.json"  # one file per task shared by all databases (
 class ApplyJournal:
     def __init__(self, project_root: Path, task: str, db_id: str, path: Path = None):
         self.path = Path(path) if path else journal_path(project_root, task, db_id)
+        self.root = Path(project_root)
         self.db_id = db_id
         self.data = {"runs": []}
         if self.path.is_file():
@@ -371,7 +447,11 @@ class ApplyJournal:
                 continue
             stages = {st.get("name"): st for st in run.get("stages", [])}
             for stage in run.get("stages", []):
-                if stage.get("outcome") in ("started", "unknown"):
+                if stage.get("runner_dir") and stage.get("outcome") in ("requested", "started"):
+                    found.append((run, f"обновление БД передано фоновому исполнителю {stage.get('requested_at')}; "
+                                       "итог ещё не записан — состояние: safe_apply.py --task "
+                                       f"{self.path.parent.name} --db {self.db_id} --apply-status"))
+                elif stage.get("outcome") in ("started", "unknown", "requested"):
                     found.append((run, f"этап '{stage.get('name')}' запущен {stage.get('started_at')}, "
                                        "завершение не подтверждено"))
             load, update = stages.get("db-load-xml"), stages.get("db-update")
@@ -379,7 +459,7 @@ class ApplyJournal:
                 found.append((run, f"загрузка запускалась {load.get('started_at')} и завершилась без "
                                    f"подтверждения (exit {load.get('exit')}): ИБ могла измениться"))
             if load and load.get("outcome") == "succeeded" and not (update and update.get("outcome") == "succeeded"):
-                if not (update and update.get("outcome") in ("started", "unknown")):
+                if not (update and update.get("outcome") in ("started", "unknown", "requested")):
                     state = update.get("outcome") if update else "не запускался"
                     found.append((run, f"загрузка выполнена {load.get('finished_at')}, обновление БД "
                                        f"не подтверждено ({state})"))
@@ -397,10 +477,26 @@ class ApplyJournal:
                 tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
                 os.replace(tmp, self.path)
             return
-        for run, _why in self.unresolved():
-            run["resolution"] = {"at": _utc_now(), "reason": reason, "resolved_from_task": by_task,
-                                 "confirmed_by": operator}
-        self._save()
+        with journal_mutex(self.path):
+            self.reload()
+            runs = [run for run, _why in self.unresolved()]
+            # after the attestation and under the mutex the launch fence also takes: retire every
+            # update request of these runs (poisoned claim) — refused while a runner lives,
+            # then nothing is written
+            for run in runs:
+                retire_update_request(self.root, run)
+            for run in runs:
+                run["resolution"] = {"at": _utc_now(), "reason": reason, "resolved_from_task": by_task,
+                                     "confirmed_by": operator}
+            self._save()
+
+    def reload(self) -> None:
+        if self.path.is_file():
+            self.data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+        if getattr(self, "run", None) is not None:
+            for run in self.data.get("runs", []):
+                if run.get("run_id") == self.run.get("run_id"):
+                    self.run = run
 
     def begin_run(self, scope: dict = None) -> None:
         import uuid
@@ -426,23 +522,635 @@ class ApplyJournal:
         self.stage["finished_at"] = _utc_now()
         self.stage["exit"] = code
         self.stage["signal"] = signal
-        if code == STAGE_TIMEOUT_EXIT:
-            outcome = "unknown"
-        elif signal == "missing":
-            outcome = "failed_no_signal"       # no protocol signal at all: nothing is confirmed
-        elif require_finish and signal == "platform-started":
-            outcome = "unknown"                # shell ended, platform end not proven (may outlive it)
-        elif code == 0 and signal == "ack":
-            outcome = "unconfirmed_without_launch"  # "success" without platform-started: not success
-        elif code == 0:
-            outcome = "succeeded"              # signal "platform-started" (or untracked test double)
-        elif signal in ("ack", "incompatible"):
-            outcome = "failed_before_launch"   # explicit refusal before 1cv8 started: IB untouched
-        else:
-            outcome = "failed_after_launch"    # 1cv8 ran (or may have run): result not confirmed
+        outcome = stage_outcome(code, signal, require_finish)
         self.stage["outcome"] = outcome
         self._save()
         return outcome
+
+
+def stage_outcome(code: int, signal, require_finish: bool = False) -> str:
+    """The verdict of one stage from its exit code and protocol signal (shared by the in-shell
+    load and the detached update runner)."""
+    if code == STAGE_TIMEOUT_EXIT:
+        return "unknown"
+    if signal == "missing":
+        return "failed_no_signal"           # no protocol signal at all: nothing is confirmed
+    if require_finish and signal == "platform-started":
+        return "unknown"                    # shell ended, platform end not proven (may outlive it)
+    if code == 0 and signal == "ack":
+        return "unconfirmed_without_launch"  # "success" without platform-started: not success
+    if code == 0:
+        return "succeeded"                  # platform-finished (or untracked test double)
+    if signal in ("ack", "incompatible"):
+        return "failed_before_launch"       # explicit refusal before 1cv8 started: IB untouched
+    return "failed_after_launch"            # 1cv8 ran (or may have run): result not confirmed
+
+
+def journal_mutex(path: Path):
+    """Short critical sections on one journal file: the detached update runner and the operator's
+    resolution re-read the file under it before they write (file updates only, never a platform run)."""
+    path = Path(path)
+    return FileLock(path.with_name(path.name + ".mutex"), JOURNAL_MUTEX_WAIT_SECONDS)
+
+
+# --- Detached UpdateDBCfg: request -> runner -> recorded outcome -> evidence -------------------
+# Launch and wait:
+#   safe_apply (agent shell, holds the database apply lock)
+#     load (in shell, as before) -> journal: db-update "requested" {request_id, plan files,
+#     profile digest, update limit, launch deadline, runner_dir} -> start the detached runner
+#     (new session / DETACHED_PROCESS + breakaway) -> wait while the shell budget lasts
+#   runner (safe_apply.py --run-update-job <run_id>, outlives the shell)
+#     liveness lock runner.alive (whole life) -> one-shot claim runner.claim (O_EXCL)
+#     -> fence under the journal mutex: same run, same request, still "requested", no
+#        resolution, deadline not passed, same profile -> "started" (the only launch point)
+#     -> db-update.ps1 (limit = apply_update_timeout_seconds) -> fence under the mutex: exit
+#        code + protocol signal ("platform-finished" required) recorded into THIS run only;
+#        success re-reads the task files (sources_changed_during_apply)
+#   --apply-status (any time, any shell; launches nothing)
+#     reads the stage, the claim and the liveness lock; after a confirmed update writes
+#     apply.json through the usual record_apply checks (sources, profile, review).
+def update_run_dir(root: Path, task: str, run_id: str) -> Path:
+    return root / "pilot-control" / task / "update-runs" / run_id
+
+
+RUNNER_TOKEN_ENV = "HARNESS_UPDATE_RUNNER_TOKEN"
+
+
+def _sha256_text(text: str) -> str:
+    import hashlib
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def admission_problem(root: Path, task: str, db_id: str, run: dict, stage: dict, cfg: dict) -> str:
+    """Re-check, right before the deferred UpdateDBCfg, on ONE parsed profile snapshot `cfg` (the
+    same snapshot the launch arguments are then built from): the binding to the profile admitted
+    for the load, the environment policy of the guard (production refused, server bases need
+    allow_apply, credential model, no extension) and the review. '' when admitted."""
+    binding = (run.get("scope") or {}).get("profile_binding")
+    try:
+        current = profile_digest(cfg, db_id)
+    except ValueError as exc:
+        return str(exc)
+    import applier_guard
+    guard = applier_guard.Guard(config=root / ".v8-project.json", specs_dir=root / "specs",
+                                control_dir=root / "pilot-control", project_root=root)
+    guard.check_environment(cfg, db_id)
+    if guard.failures:
+        return "допуск базы: " + "; ".join(guard.failures)
+    if not binding or stage.get("admission_digest") != binding:
+        return "запрос обновления не привязан к профилю, допущенному для загрузки"
+    if current != binding:
+        return "профиль базы изменился после загрузки (привязка прогона не совпадает)"
+    review_path = root / "pilot-control" / task / "review.md"
+    try:
+        verdict = str(applier_guard._parse_yaml_block(review_path.read_text(encoding="utf-8-sig"))
+                      .get("verdict", "")).strip().lower()
+    except OSError:
+        verdict = ""
+    if verdict != "approved":
+        return f"review: verdict='{verdict}' — требуется 'approved'"
+    # the review that admitted the run still stands: same content fingerprint as recorded at the
+    # load (a re-issued review of other content, or none, stops the update). Live source edits are
+    # not a launch question: the update applies the loaded (reviewed) snapshot; they are caught
+    # when the evidence is written (sources_changed_during_apply).
+    if review_content_hash(root, task) != run.get("scope", {}).get("review_content_hash"):
+        return "review: content_hash в review.md отличается от проверенного в этом прогоне"
+    return ""
+
+
+def credential_values(db: dict) -> list:
+    """Credential values this run can see (database and repository), for masking runner output."""
+    values = []
+    for section in (db, db.get("repository") or {}):
+        for key in ("password_env", "username_env"):
+            name = str(section.get(key) or "").strip()
+            if name and os.environ.get(name):
+                values.append(os.environ[name])
+        if section.get("username"):
+            values.append(str(section["username"]))
+    return sorted({v for v in values if v}, key=len, reverse=True)
+
+
+def mask_values(text: str, secrets) -> str:
+    """Replace every occurrence of every secret with ***, also where values overlap or nest
+    (all matched spans are merged before replacing, so no fragment of a value stays)."""
+    if not text or not secrets:
+        return text
+    spans = []
+    for secret in secrets:
+        start = text.find(secret)
+        while start != -1:
+            spans.append((start, start + len(secret)))
+            start = text.find(secret, start + 1)
+    if not spans:
+        return text
+    spans.sort()
+    merged = [list(spans[0])]
+    for a, b in spans[1:]:
+        if a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    out, pos = [], 0
+    for a, b in merged:
+        out.append(text[pos:a])
+        out.append("***")
+        pos = b
+    out.append(text[pos:])
+    return "".join(out)
+
+
+class MaskedLog:
+    """Line-buffered writer for runner.log: stdout, stderr and platform diagnostics are masked
+    (credential values and redact()) BEFORE they reach the persistent file."""
+
+    def __init__(self, fh, secrets):
+        self.fh, self.secrets, self.pending = fh, list(secrets), ""
+
+    def write(self, text):
+        self.pending += text
+        if "\n" in self.pending:
+            done, self.pending = self.pending.rsplit("\n", 1)
+            self.fh.write(redact(mask_values(done + "\n", self.secrets)))
+            self.fh.flush()
+        return len(text)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        if self.pending:
+            self.fh.write(redact(mask_values(self.pending, self.secrets)))
+            self.pending = ""
+        self.fh.flush()
+
+
+def _update_stage(run: dict):
+    found = [st for st in run.get("stages", []) if st.get("name") == "db-update"]
+    return found[-1] if found else None
+
+
+def _read_runs(root: Path, task: str, db_id: str) -> list:
+    path = journal_path(root, task, db_id)
+    if not path.is_file():
+        return []
+    return [r for r in json.loads(path.read_text(encoding="utf-8-sig")).get("runs", []) if r.get("db") == db_id]
+
+
+def _read_run(root: Path, task: str, db_id: str, run_id: str):
+    return next((r for r in _read_runs(root, task, db_id) if r.get("run_id") == run_id), None)
+
+
+def _claim(run_dir: Path, by: str) -> bool:
+    """OS-atomic one-shot claim of a requested update: exactly one runner ever, or a poison that
+    makes every later runner refuse. True when this call created the claim."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(run_dir / "runner.claim"), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"by": by, "pid": os.getpid(), "at": _utc_now()}))
+    return True
+
+
+def _runner_alive(run_dir: Path) -> bool:
+    if not (run_dir / "runner.alive").exists():
+        return False  # no runner ever took the liveness lock (probing creates nothing)
+    try:
+        with FileLock(run_dir / "runner.alive", 0):
+            return False
+    except Busy:
+        return True
+
+
+def _deadline_passed(stage: dict) -> bool:
+    from datetime import datetime, timezone
+    due = stage.get("launch_deadline", "")
+    return bool(due) and datetime.now(timezone.utc) > datetime.fromisoformat(due)
+
+
+def update_state(root: Path, task: str, db_id: str, run_id: str):
+    """(state, run, stage). state: succeeded | failed | unknown | not_launched | running | starting
+    | absent. Reads only: never starts, claims or poisons anything. A request past its launch
+    deadline (read under the journal mutex, where the launch fence decides) can never start."""
+    path = journal_path(root, task, db_id)
+    for _attempt in range(2):
+        run = _read_run(root, task, db_id, run_id)
+        stage = _update_stage(run) if run else None
+        if not stage:
+            return "absent", run, stage
+        outcome = stage.get("outcome")
+        if outcome == "succeeded":
+            return "succeeded", run, stage
+        if outcome in ("failed_after_launch", "failed_before_launch", "failed_no_signal", "unconfirmed_without_launch"):
+            return "failed", run, stage
+        if outcome == "unknown":
+            return "unknown", run, stage
+        if outcome == "not_started" or not stage.get("runner_dir"):
+            return ("not_launched" if outcome == "not_started" else "unknown"), run, stage
+        run_dir = root / stage["runner_dir"]
+        if _runner_alive(run_dir):
+            return ("starting" if outcome == "requested" else "running"), run, stage
+        if outcome == "requested":
+            claimed = (run_dir / "runner.claim").exists()
+            with journal_mutex(path):   # the fence decides under this mutex: same view
+                again = _update_stage(_read_run(root, task, db_id, run_id) or {})
+                if again and again.get("outcome") != outcome:
+                    continue
+                if claimed or _deadline_passed(again or stage):
+                    return "not_launched", run, stage  # claim used by a dead runner, or too late to pass the fence
+            return "starting", run, stage
+        # started, runner gone: re-read once — it may have recorded its result just before exiting
+        again = _update_stage(_read_run(root, task, db_id, run_id) or {})
+        if again and again.get("outcome") != outcome:
+            continue
+        return "unknown", run, stage
+    return "unknown", run, stage
+
+
+def update_blocker(root: Path, task: str, db_id: str, run: dict, launchable_blocks: bool) -> str:
+    """Read-only (before any operator attestation): a reason this pending run cannot be closed
+    now, or ''. Blocks while its runner lives; with launchable_blocks also while the request can
+    still be started (no poisoning allowed — e.g. --confirm-applied without attestation)."""
+    stage = _update_stage(run)
+    if not stage or not stage.get("runner_dir") or stage.get("outcome") not in ("requested", "started"):
+        return ""
+    state, _run, _stage = update_state(root, run.get("task") or task, db_id, run.get("run_id"))
+    if state == "running" or (state == "starting" and (launchable_blocks or _runner_alive(root / stage["runner_dir"]))):
+        return (f"обновление БД прогона {run.get('run_id')} ещё выполняет или может запустить фоновый исполнитель "
+                f"— дождитесь итога: safe_apply.py --task {run.get('task')} --db {db_id} --apply-status")
+    return ""
+
+
+class UpdateRunnerBusy(RuntimeError):
+    pass
+
+
+def retire_update_request(root: Path, run: dict) -> None:
+    """Called by ApplyJournal.resolve under the journal mutex, AFTER the operator attestation:
+    poison the request (no runner may start it any more) and refuse while a runner lives."""
+    stage = _update_stage(run)
+    if not stage or not stage.get("runner_dir") or stage.get("outcome") not in ("requested", "started"):
+        return
+    run_dir = root / stage["runner_dir"]
+    if _runner_alive(run_dir):
+        raise UpdateRunnerBusy(f"прогон {run.get('run_id')}: фоновый исполнитель обновления жив")
+    _claim(run_dir, "operator resolution (attested): no runner may start this request any more")
+    if _runner_alive(run_dir):  # a runner took its liveness lock in between: it can no longer claim
+        raise UpdateRunnerBusy(f"прогон {run.get('run_id')}: фоновый исполнитель обновления жив")
+
+
+def request_update(journal, root: Path, task: str, db: dict, plan_files: list):
+    """Journal the update request (before any runner exists). Returns (stage, launch token):
+    only the hash of the token is stored; the token goes to the runner this call starts."""
+    import uuid
+    import secrets as _secrets
+    from datetime import datetime, timezone, timedelta
+    run_id = journal.run["run_id"]
+    run_dir = update_run_dir(root, task, run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    token = _secrets.token_hex(32)
+    stage = {"name": "db-update", "outcome": "requested", "requested_at": _utc_now(),
+             "request_id": uuid.uuid4().hex, "timeout_seconds": update_timeout_seconds(db),
+             "launch_deadline": (datetime.now(timezone.utc) + timedelta(seconds=UPDATE_LAUNCH_GRACE_SECONDS)).isoformat(),
+             "runner_dir": str(run_dir.relative_to(root)).replace("\\", "/"),
+             "plan_files": list(plan_files),
+             # inherited from the run (fixed before the load), never re-read from the profile here
+             "admission_digest": journal.run["scope"]["profile_binding"],
+             "token_sha256": _sha256_text(token)}
+    journal.run["stages"].append(stage)
+    journal.stage = stage
+    journal._save()
+    return stage, token
+
+
+def _spawn_update_runner(root: Path, task: str, db_id: str, run_id: str, token: str) -> None:
+    """Detach the update runner from the agent shell (as safe_repository._start_background).
+    The launch token travels in the child's environment, never in its command line."""
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--task", task, "--db", db_id,
+           "--project-root", str(root), "--run-update-job", run_id]
+    kwargs = dict(cwd=str(root), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL, close_fds=True, env=dict(os.environ, **{RUNNER_TOKEN_ENV: token}))
+    if os.name == "nt":
+        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        try:
+            proc = subprocess.Popen(cmd, creationflags=flags | 0x01000000, **kwargs)  # + CREATE_BREAKAWAY_FROM_JOB
+        except OSError:
+            proc = subprocess.Popen(cmd, creationflags=flags, **kwargs)  # the job forbids breakaway
+    else:
+        proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+    _DETACHED.append(proc)  # never waited for: it outlives this call by design
+
+
+_DETACHED = []
+
+
+def run_update_job(root: Path, task: str, db_id: str, run_id: str, token: str) -> int:
+    """The detached runner: launches the requested UpdateDBCfg at most once and records its
+    outcome into its own run. Only the process started by the requesting apply knows the token;
+    a call without it is refused before the claim (the claim stays for the real runner)."""
+    root = Path(root).resolve()
+    run_dir = update_run_dir(root, task, run_id)
+    if not run_dir.is_dir():
+        print(f"update runner: no request directory for run {run_id}", file=sys.stderr)
+        return 1
+    run = _read_run(root, task, db_id, run_id)
+    stage = _update_stage(run) if run else None
+    if not stage or not token or _sha256_text(token) != stage.get("token_sha256"):
+        print("update runner: no valid launch token for this request — refused (internal command)", file=sys.stderr)
+        return 1
+    try:
+        alive = FileLock(run_dir / "runner.alive", 0).__enter__()  # held until this process ends
+    except Busy:
+        print("update runner: another runner of this request is alive — refused", file=sys.stderr)
+        return 1
+    try:
+        if not _claim(run_dir, "runner"):
+            print("update runner: request already claimed (by a runner or poisoned) — refused", file=sys.stderr)
+            return 1
+        return _run_update_claimed(root, task, db_id, run_id, run_dir)
+    finally:
+        alive.__exit__(None, None, None)
+
+
+def _record_not_started(path: Path, run_id: str, request_id: str, reason: str) -> None:
+    with journal_mutex(path):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        for run in data.get("runs", []):
+            stage = _update_stage(run) if run.get("run_id") == run_id else None
+            if stage and stage.get("request_id") == request_id and stage.get("outcome") == "requested":
+                stage.update(outcome="not_started", reason=reason, at=_utc_now())
+        _write_journal(path, data)
+
+
+def _write_journal(path: Path, data: dict) -> None:
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _run_update_claimed(root: Path, task: str, db_id: str, run_id: str, run_dir: Path) -> int:
+    global STAGE_MARKER, STAGE_TIMEOUT_SECONDS, SKILL_CWD, LAST_STAGE_SIGNAL
+    path = journal_path(root, task, db_id)
+    # 1. launch fence: the single point where this request may become a platform run
+    with journal_mutex(path):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        run = next((r for r in data.get("runs", []) if r.get("run_id") == run_id and r.get("db") == db_id), None)
+        stage = _update_stage(run) if run else None
+        if not stage or stage.get("runner_dir") != str(run_dir.relative_to(root)).replace("\\", "/"):
+            print("update runner: the journal has no update request for this run — refused", file=sys.stderr)
+            return 1
+        request_id = stage.get("request_id")
+        reason = ""
+        from datetime import datetime, timezone
+        if stage.get("outcome") != "requested":
+            reason = f"stage is {stage.get('outcome')}, not requested"
+        elif run.get("resolution"):
+            reason = "run was resolved by the operator"
+        elif datetime.now(timezone.utc) > datetime.fromisoformat(stage["launch_deadline"]):
+            reason = "launch deadline passed"
+        else:
+            # ONE read of the profile: the binding and the admission are checked on it, and the
+            # launch arguments are built from it (no second read between check and launch)
+            db = {}
+            try:
+                cfg = read_profile_snapshot(root)
+            except (OSError, ValueError) as exc:
+                cfg, reason = None, f"реестр баз не читается: {exc}"
+            if cfg is not None:
+                reason = admission_problem(root, task, db_id, run, stage, cfg)
+                if not reason:
+                    try:
+                        db = snapshot_db(cfg, db_id)
+                    except ValueError as exc:
+                        reason = str(exc)
+                    if not reason and isinstance(sys.stdout, MaskedLog):
+                        sys.stdout.secrets = sorted(set(sys.stdout.secrets) | set(credential_values(db)),
+                                                    key=len, reverse=True)
+            try:
+                if not reason and (not db or db.get("configSrc") is None):
+                    reason = "database profile unavailable"
+                elif not reason and update_timeout_seconds(db) != stage.get("timeout_seconds"):
+                    reason = "update limit changed after the request"
+            except ValueError as exc:
+                reason = str(exc)
+        if reason:
+            if stage.get("outcome") == "requested":
+                stage.update(outcome="not_started", reason=f"runner refused to launch: {reason}", at=_utc_now())
+                _write_journal(path, data)
+            print(f"update runner: launch refused — {reason}", file=sys.stderr)
+            return 1
+        stage.update(outcome="started", started_at=_utc_now(), runner_pid=os.getpid())
+        _write_journal(path, data)
+    # 2. the update itself (limit: apply_update_timeout_seconds, not the shell budget)
+    saved = (STAGE_MARKER, STAGE_TIMEOUT_SECONDS, SKILL_CWD)
+    STAGE_MARKER = str(run_dir / "stage.marker")
+    STAGE_TIMEOUT_SECONDS = stage["timeout_seconds"]
+    SKILL_CWD = str(root)
+    code, signal = 2, "missing"
+    try:
+        skills_dir = find_skills_dir(root)
+        if not skills_dir.is_dir():
+            skills_dir = find_skills_dir(ROOT)
+        LAST_STAGE_SIGNAL = None  # set by run_skill only; never a value left by an earlier stage
+        code = run_skill("db-update", build_ps_args(db, str(db.get("configSrc")), [], is_update=True), skills_dir)
+        signal = LAST_STAGE_SIGNAL
+    finally:
+        STAGE_MARKER, STAGE_TIMEOUT_SECONDS, SKILL_CWD = saved
+        _finalize_update(root, task, db_id, run_id, request_id, code, signal)
+    return 0 if code == 0 else 1
+
+
+def _finalize_update(root: Path, task: str, db_id: str, run_id: str, request_id: str, code: int, signal) -> str:
+    """Record fence: the outcome goes into THIS run's started stage of THIS request only. Anything
+    else (resolved meanwhile, another request) keeps its state; the late result is attached for
+    diagnosis and never becomes success."""
+    path = journal_path(root, task, db_id)
+    outcome = stage_outcome(code, signal, require_finish=True)
+    with journal_mutex(path):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        run = next((r for r in data.get("runs", []) if r.get("run_id") == run_id and r.get("db") == db_id), None)
+        stage = _update_stage(run) if run else None
+        if (not stage or stage.get("request_id") != request_id or stage.get("outcome") != "started"
+                or run.get("resolution")):
+            if stage is not None:
+                stage.setdefault("late_results", []).append(
+                    {"at": _utc_now(), "request_id": request_id, "exit": code, "signal": signal,
+                     "would_be": outcome})
+                _write_journal(path, data)
+            return "late"
+        stage.update(finished_at=_utc_now(), exit=code, signal=signal, outcome=outcome)
+        if outcome == "succeeded":
+            # were the task files changed while the stages ran? (as the in-shell apply did)
+            plan = stage.get("plan_files") or run.get("scope", {}).get("files", [])
+            recorded = run.get("scope", {}).get("file_hashes", {})
+            again, _ = read_snapshot(root, scope_paths(task, plan))
+            moved = sorted(k for k in recorded if again.get(k) != recorded[k])
+            if moved:
+                run["sources_changed_during_apply"] = moved
+        _write_journal(path, data)
+        return outcome
+
+
+def settle_update(root: Path, task: str, db_id: str, db: dict, run: dict, stage: dict) -> int:
+    """After a confirmed UpdateDBCfg: the checks of the in-shell apply, then apply.json (repository
+    profiles). Only for the CURRENT run of the task on the database, decided again under the
+    journal mutex right before the write (an older success never overwrites a newer record).
+    Idempotent: a record of this run is not written twice."""
+    moved = run.get("sources_changed_during_apply")
+    if moved:
+        print(f"ERROR: во время apply изменились {', '.join(moved)}: загружена может быть любая версия. "
+              "Evidence для помещения не записано. Верните проверенную версию или пройдите повторный "
+              "review, затем повторите apply.", file=sys.stderr)
+        return 1
+    if not db.get("repository", {}).get("enabled"):
+        return 0
+    from repository_support import record_apply, receipt_root
+    scope = run.get("scope", {})
+    plan = stage.get("plan_files") or scope.get("files", [])
+    existing = receipt_root(root, task) / "apply.json"
+    with journal_mutex(journal_path(root, task, db_id)):
+        runs = _read_runs(root, task, db_id)
+        current = runs[-1] if runs else None
+        if not current or current.get("run_id") != run.get("run_id"):
+            print(f"ERROR: evidence для прогона {run.get('run_id')} не записано: актуальный прогон задачи — "
+                  f"{current.get('run_id') if current else '?'}; его состояние — --apply-status", file=sys.stderr)
+            return 1
+        fresh = _update_stage(current)
+        if not fresh or fresh.get("request_id") != stage.get("request_id") or fresh.get("outcome") != "succeeded" \
+                or current.get("resolution") or current.get("sources_changed_during_apply"):
+            print(f"ERROR: evidence для прогона {run.get('run_id')} не записано: состояние обновления изменилось",
+                  file=sys.stderr)
+            return 1
+        try:
+            if existing.is_file() and json.loads(existing.read_text(encoding="utf-8-sig")).get("run_id") == run.get("run_id"):
+                return 0
+        except (OSError, ValueError):
+            pass
+        try:
+            record_apply(root, task, db_id, plan, str(db.get("configSrc")),
+                         snapshot={"profile_hash": scope.get("profile_hash"), "file_hashes": scope.get("file_hashes")},
+                         review_content_hash=scope.get("review_content_hash", ""), run_id=run.get("run_id"))
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: БД обновлена, но запись evidence не удалась: {redact(str(exc))}. "
+                  "Не повторять apply автоматически; помещение требует диагностики.", file=sys.stderr)
+            return 1
+    return 0
+
+
+def report_update(root: Path, task: str, db_id: str, db: dict, state: str, run, stage) -> int:
+    """One verdict for the waiting apply and for --apply-status."""
+    run_id = run.get("run_id") if run else "?"
+    status_cmd = f"python scripts/safe_apply.py --task {task} --db {db_id} --apply-status"
+    if state == "succeeded":
+        code = settle_update(root, task, db_id, db, run, stage)
+        if code == 0:
+            print(f"\n=== safe_apply: обновление БД подтверждено (run {run_id}, exit 0, platform-finished); "
+                  "apply выполнен успешно (load-xml + update) ===")
+        return code
+    if state == "failed":
+        print(f"=== safe_apply: update завершился с ошибкой (run {run_id}, {stage.get('outcome')}, "
+              f"exit {stage.get('exit')}) ===")
+        print("Восстановление — ручная процедура (внешний backup).")
+        return 1
+    if state in ("running", "starting"):
+        print(f"=== safe_apply: обновление БД выполняется в фоне (run {run_id}, {state}, "
+              f"лимит {stage.get('timeout_seconds')} с); оболочку можно закрыть. Состояние: {status_cmd} ===")
+        return UPDATE_RUNNING_EXIT
+    if state == "not_launched":
+        print(f"=== safe_apply: загрузка выполнена, обновление БД НЕ запускалось (run {run_id}: "
+              f"{stage.get('reason') or 'исполнитель не стартовал до срока'}); следующий apply потребует "
+              "сверки (--resolve-unknown-outcome / --confirm-applied) ===")
+        return UNRESOLVED_EXIT
+    print(f"=== safe_apply: update — исход неизвестен (run {run_id}): "
+          + ("фоновый исполнитель остановился без записанного итога; " if stage and stage.get("outcome") == "started" else "")
+          + "загрузка выполнена, обновление БД не подтверждено. Сверьте процессы 1cv8 и состояние ИБ, затем "
+            "--confirm-applied или --resolve-unknown-outcome ===")
+    return UNRESOLVED_EXIT
+
+
+def wait_update(root: Path, task: str, db_id: str, run_id: str, seconds: float):
+    end = time.monotonic() + max(0.0, seconds)
+    while True:
+        state, run, stage = update_state(root, task, db_id, run_id)
+        if state not in ("running", "starting") or time.monotonic() >= end:
+            return state, run, stage
+        time.sleep(0.5)
+
+
+def apply_lock_path(root: Path, db_id: str) -> Path:
+    import hashlib
+    return root / "logs" / "apply-locks" / (hashlib.sha256(db_id.encode("utf-8")).hexdigest()[:16] + ".lock")
+
+
+def _apply_in_progress(root: Path, db_id: str) -> bool:
+    """Is a safe_apply holding the database apply lock right now? (probe; creates nothing)"""
+    lock = apply_lock_path(root, db_id)
+    if not lock.exists():
+        return False
+    try:
+        with FileLock(lock, 0):
+            return False
+    except Busy:
+        return True
+
+
+def run_phase_state(root: Path, db_id: str, run: dict):
+    """State of a run that has not reached the update stage (its load runs in the shell)."""
+    stages = run.get("stages", [])
+    load = next((st for st in reversed(stages) if st.get("name") == "db-load-xml"), None)
+    if _apply_in_progress(root, db_id) and not run.get("resolution"):
+        return "running", load
+    if load is None:
+        return "not_launched", None
+    outcome = load.get("outcome")
+    if outcome in ("started", "unknown"):
+        return "unknown", load
+    if outcome == "succeeded":
+        return "not_launched", load    # loaded, the update was never requested
+    if outcome == "failed_before_launch":
+        return "not_launched", load
+    return "failed", load
+
+
+def apply_status(root: Path, task: str, db_id: str, db: dict, wait_seconds: int) -> int:
+    """--apply-status: the state of the CURRENT (latest) run of this task on this database —
+    also while that run has not reached the update. Starts, claims and poisons nothing; after a
+    confirmed update of the current run writes apply.json (same checks as the in-shell apply)."""
+    runs = _read_runs(root, task, db_id)
+    if not runs:
+        print(f"=== safe_apply: по задаче {task} и базе '{db_id}' прогонов apply нет ===")
+        return 2
+    run = runs[-1]
+    run_id = run["run_id"]
+    if not _update_stage(run):
+        state, load = run_phase_state(root, db_id, run)
+        print(json.dumps({"run_id": run_id, "state": state, "phase": "load",
+                          "load_outcome": load.get("outcome") if load else None}, ensure_ascii=False))
+        if run.get("resolution"):
+            print(f"=== safe_apply: прогон {run_id} закрыт оператором; обновление не запускалось ===")
+            return UNRESOLVED_EXIT
+        if state == "running":
+            print(f"=== safe_apply: прогон {run_id} ещё выполняется (загрузка или подготовка обновления) ===")
+            return UPDATE_RUNNING_EXIT
+        if state == "failed":
+            print(f"=== safe_apply: загрузка прогона {run_id} завершилась с ошибкой ({load.get('outcome')}) ===")
+            return 1
+        print(f"=== safe_apply: прогон {run_id}: обновление БД не запускалось, исход загрузки — "
+              f"{load.get('outcome') if load else 'нет'}; см. журнал и шаги восстановления ===")
+        return UNRESOLVED_EXIT
+    state, run, stage = wait_update(root, task, db_id, run_id, min(max(wait_seconds, 0), STATUS_WAIT_LIMIT_SECONDS))
+    if run.get("resolution"):
+        print(f"=== safe_apply: прогон {run_id} закрыт оператором ({run['resolution'].get('method') or run['resolution'].get('reason')}); "
+              f"обновление: {stage.get('outcome')} ===")
+        return 0 if state == "succeeded" else UNRESOLVED_EXIT
+    print(json.dumps({"run_id": run_id, "state": state, "phase": "update", "outcome": stage.get("outcome"),
+                      "requested_at": stage.get("requested_at"), "started_at": stage.get("started_at"),
+                      "finished_at": stage.get("finished_at"), "exit": stage.get("exit"),
+                      "signal": stage.get("signal"), "timeout_seconds": stage.get("timeout_seconds")},
+                     ensure_ascii=False))
+    return report_update(root, task, db_id, db, state, run, stage)
 
 
 # --- Confirmation of an already applied change after an interrupted run --------------------
@@ -1028,6 +1736,12 @@ def _main(held: list) -> int:
     parser.add_argument("--verify-timeout-seconds", type=int, default=0,
                         help="--confirm-applied: лимит сверки (60..7200 с; по умолчанию = лимит этапа профиля). "
                              "Параметр вызова, а не профиля: профиль и его хеш не меняются")
+    parser.add_argument("--apply-status", action="store_true",
+                        help="состояние обновления БД последнего прогона этой задачи по этой базе; ничего не "
+                             "запускает. После подтверждённого обновления записывает evidence (apply.json)")
+    parser.add_argument("--wait-seconds", type=int, default=0,
+                        help=f"--apply-status: сколько ждать итога в этом вызове (0..{STATUS_WAIT_LIMIT_SECONDS})")
+    parser.add_argument("--run-update-job", default="", help=argparse.SUPPRESS)  # internal: detached runner
     parser.add_argument("--baseline", default="unknown", choices=["unknown", "confirmed", "stale"],
                         help="DB baseline state: unknown (default, WARN в guard) | confirmed "
                              "(явное подтверждение пользователя baseline sync repository → DB) | "
@@ -1057,10 +1771,42 @@ def _main(held: list) -> int:
     task = args.task.strip()
     db_id = args.db.strip()
     project_root = args.project_root.strip()
+    if args.wait_seconds and not args.apply_status:
+        print("ERROR: --wait-seconds: только с --apply-status", file=sys.stderr)
+        return 2
+    others = (args.dry_run, args.confirm_applied, bool(args.resolve_unknown_outcome), args.baseline != "unknown",
+              bool(args.shell_budget_seconds))
+    if (args.apply_status or args.run_update_job) and (any(others) or (args.apply_status and args.run_update_job)):
+        print("ERROR: --apply-status / --run-update-job не сочетаются с другими режимами", file=sys.stderr)
+        return 2
+    if args.run_update_job:
+        # internal: only the process started by the requesting apply has the launch token (in its
+        # environment, never in argv); without it nothing is read, claimed or written
+        token = os.environ.pop(RUNNER_TOKEN_ENV, "")
+        if not token:
+            print("ERROR: --run-update-job — внутренняя команда фонового исполнителя; состояние прогона: "
+                  "--apply-status", file=sys.stderr)
+            return 2
+        if not validate_task_id_simple(task) or not re.fullmatch(r"[0-9a-f]{12}", args.run_update_job):
+            print("ERROR: --run-update-job: неверные task/run", file=sys.stderr)
+            return 2
+        root = Path(project_root).resolve() if project_root else ROOT
+        run_dir = update_run_dir(root, task, args.run_update_job)
+        if not run_dir.is_dir():
+            print("ERROR: --run-update-job: нет запроса обновления для этого прогона", file=sys.stderr)
+            return 2
+        secrets = credential_values(load_db_config(db_id, root) or {})
+        with open(run_dir / "runner.log", "a", encoding="utf-8") as fh:
+            log = MaskedLog(fh, secrets)  # masked before anything reaches the persistent file
+            sys.stdout = sys.stderr = log  # detached: no console; output stays next to the request
+            try:
+                return run_update_job(root, task, db_id, args.run_update_job, token)
+            finally:
+                log.close()
 
     # 1. Найти базу и configSrc
     project_root_path = Path(project_root).resolve() if project_root else ROOT
-    db = load_db_config(db_id, project_root_path)
+    db, admitted_profile, profile_snapshot = load_db_snapshot(db_id, project_root_path)
     if not db:
         return 2
     if not isinstance(db.get("repository", {}), dict):
@@ -1073,12 +1819,21 @@ def _main(held: list) -> int:
     if not config_src:
         print(f"ERROR: configSrc не задан для базы '{db_id}'", file=sys.stderr)
         return 2
+    if args.apply_status:
+        if not validate_task_id_simple(task):
+            print("ERROR: неверный TASK-ID", file=sys.stderr)
+            return 2
+        if not 0 <= args.wait_seconds <= STATUS_WAIT_LIMIT_SECONDS:
+            print(f"ERROR: --wait-seconds: 0..{STATUS_WAIT_LIMIT_SECONDS}", file=sys.stderr)
+            return 2
+        # no apply lock: the apply that requested the update may still hold it while it waits
+        return apply_status(project_root_path, task, db_id, db, args.wait_seconds)
 
     # 1a. Незавершённый apply: проверяется ДО guard и lock-refresh (платформа не запускается)
     global STAGE_TIMEOUT_SECONDS, SKILL_CWD, STAGE_MARKER
     # one apply per database at a time: held until this process exits (kernel lock)
     import hashlib
-    lock_path = project_root_path / "logs" / "apply-locks" / (hashlib.sha256(db_id.encode("utf-8")).hexdigest()[:16] + ".lock")
+    lock_path = apply_lock_path(project_root_path, db_id)
     lock = FileLock(lock_path, 0)
     try:
         lock.__enter__()
@@ -1093,6 +1848,7 @@ def _main(held: list) -> int:
     try:
         STAGE_TIMEOUT_SECONDS = stage_timeout_seconds(db)
         stage_limit = STAGE_TIMEOUT_SECONDS
+        update_timeout_seconds(db)  # before guard, lock-refresh and load: a bad limit starts nothing
         journal = ApplyJournal(project_root_path, task, db_id)
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -1111,6 +1867,15 @@ def _main(held: list) -> int:
             return OPERATOR_EXIT
     # under the database lock: every task's journal of this workspace counts
     pending = unresolved_for_database(project_root_path, db_id)
+    if pending and (args.confirm_applied or args.resolve_unknown_outcome):
+        # read-only before any attestation: a living runner blocks closing the run. Poisoning an
+        # unclaimed request happens only inside ApplyJournal.resolve (after the attestation);
+        # --confirm-applied never poisons, so it also waits while the request can still start.
+        for j, run, _why in pending:
+            busy = update_blocker(project_root_path, task, db_id, run, launchable_blocks=bool(args.confirm_applied)) if j else ""
+            if busy:
+                print(f"ERROR: {busy}. Закрытие прогона не записано.", file=sys.stderr)
+                return UPDATE_RUNNING_EXIT
     if args.confirm_applied:
         return confirm_applied(project_root_path, task, db_id, db, config_src, journal, pending, args, stage_budget)
     if pending and not args.resolve_unknown_outcome:
@@ -1140,7 +1905,11 @@ def _main(held: list) -> int:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return OPERATOR_EXIT
             for journal_with_pending in {id(j): j for j, _r, _w in pending}.values():
-                journal_with_pending.resolve(args.resolve_unknown_outcome.strip(), by_task=task, operator=operator)
+                try:
+                    journal_with_pending.resolve(args.resolve_unknown_outcome.strip(), by_task=task, operator=operator)
+                except UpdateRunnerBusy as exc:
+                    print(f"ERROR: {exc} — закрытие прогона не записано; состояние: --apply-status", file=sys.stderr)
+                    return UPDATE_RUNNING_EXIT
                 release_resolved_snapshots(journal_with_pending)
             journal = ApplyJournal(project_root_path, task, db_id)  # re-read: resolutions were written
     if not args.dry_run:
@@ -1169,9 +1938,21 @@ def _main(held: list) -> int:
 
     baseline_confirmation = args.baseline_confirmation
 
-    # 5. Guard (load-xml Partial)
-    guard_exit = run_guard(task, db_id, config_src, files_rel, project_root,
-                           baseline=str(getattr(args, "baseline", "unknown")))
+    # 5. Guard (load-xml Partial) — on the exact bytes of the profile read at the start: the guard
+    # admits the same profile the lock-refresh, the repository connection and the load use
+    try:
+        guard_profile = write_guard_profile(project_root_path, profile_snapshot)
+    except OSError as exc:
+        print(f"ERROR: снимок профиля для guard не записан: {exc}", file=sys.stderr)
+        return 2
+    try:
+        guard_exit = run_guard(task, db_id, config_src, files_rel, project_root,
+                               baseline=str(getattr(args, "baseline", "unknown")), config_path=guard_profile)
+    finally:
+        try:
+            guard_profile.unlink()
+        except OSError:
+            pass
     if guard_exit != 0:
         return 1
 
@@ -1187,7 +1968,8 @@ def _main(held: list) -> int:
     if db.get("repository", {}).get("enabled"):
         from safe_repository import before_apply
         try:
-            before_apply(project_root_path, db_id, task, plan_files, config_src, args.dry_run)
+            before_apply(project_root_path, db_id, task, plan_files, config_src, args.dry_run,
+                         config=profile_snapshot.cfg)
         except (ValueError, OSError) as exc:
             print(f"ERROR repository preflight: {exc}", file=sys.stderr)
             return 1
@@ -1201,6 +1983,18 @@ def _main(held: list) -> int:
     if not skills_dir.is_dir():
         # Fallback: harness skills (for development)
         skills_dir = find_skills_dir(ROOT)
+    # the detached update needs "platform-finished" from db-update: an old skill would turn every
+    # load into an unconfirmed update, so it is refused BEFORE the load (platform not started)
+    update_script = skills_dir / "db-update" / "scripts" / "db-update.ps1"
+    try:
+        update_text = update_script.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        update_text = ""
+    missing = [t for t in (STAGE_PROTOCOL_TOKEN, UPDATE_FINISH_TOKEN) if t not in update_text]
+    if missing:
+        print(f"\n=== safe_apply: apply НЕ запущен: навык {update_script} не поддерживает протокол фонового "
+              f"обновления ({', '.join(missing)}) — обновите Harness; платформа не запускалась ===")
+        return INCOMPATIBLE_EXIT
     ps_args_load = build_ps_args(db, config_src, files_rel, is_update=False)
     scope = {"files": sorted(plan_files), "file_hashes": snap_raw, "review_content_hash": reviewed_hash}
     if db.get("repository", {}).get("enabled"):
@@ -1209,11 +2003,16 @@ def _main(held: list) -> int:
         # refreshed into this process by profile()). Values never appear in arguments or output.
         try:
             from repository_support import profile as repository_profile
-            repo_db = repository_profile(project_root_path, db_id, "lock")
+            repo_db = repository_profile(project_root_path, db_id, "lock", config=profile_snapshot.cfg)
             scope = dict(run_scope(project_root_path, task, repo_db, config_src, plan_files, file_hashes=snap_raw),
                          review_content_hash=reviewed_hash)
         except (ValueError, OSError) as exc:
             print(f"ERROR repository profile for load: {redact(str(exc))}", file=sys.stderr)
+            return 2
+        if any((repo_db.get("repository") or {}).get(k) != (db.get("repository") or {}).get(k)
+               for k in ("path", "username_env", "password_env", "credential_source")):
+            print("ERROR: профиль хранилища для загрузки отличается от допущенного профиля базы; "
+                  "загрузка не запускалась", file=sys.stderr)
             return 2
         ps_args_load += repository_load_args(repo_db["repository"])
     # the platform reads the reviewed bytes, never the live configSrc
@@ -1224,6 +2023,19 @@ def _main(held: list) -> int:
         return 2
     ps_args_load = snapshot_config_dir(ps_args_load, snapshot_dir)
     scope["load_snapshot"] = str(snapshot_dir.relative_to(project_root_path)).replace("\\", "/")
+    # binding to the admitted profile, fixed BEFORE the first change of the infobase: the profile
+    # read at the start (guard, arguments) must still be the profile on disk now; the update
+    # request inherits this binding and the runner launches only on a profile equal to it
+    try:
+        current_profile = profile_digest(read_profile_snapshot(project_root_path), db_id)
+    except (OSError, ValueError) as exc:
+        current_profile = f"unreadable: {exc}"
+    if not admitted_profile or current_profile != admitted_profile:
+        remove_load_snapshot(project_root_path, scope["load_snapshot"])
+        print("ERROR: профиль базы изменился во время подготовки apply (после проверки допуска); "
+              "загрузка не запускалась — повторите apply", file=sys.stderr)
+        return 2
+    scope["profile_binding"] = admitted_profile
     try:
         journal.begin_run(scope)
         if baseline_confirmation:
@@ -1257,51 +2069,36 @@ def _main(held: list) -> int:
         print("Восстановление — ручная процедура (внешний backup).")
         return 1
 
-    # 7. db-update (UpdateDBCfg)
-    ps_args_update = build_ps_args(db, config_src, files_rel, is_update=True)
-    STAGE_TIMEOUT_SECONDS = stage_budget("db-update")
-    if not STAGE_TIMEOUT_SECONDS:
-        journal.skip("db-update", "shell budget exhausted before start")
+    # 7. db-update (UpdateDBCfg) — detached from the agent shell (see "Detached UpdateDBCfg").
+    # The shell budget only decides whether the request can be made and how long this call waits;
+    # the update itself is bounded by apply_update_timeout_seconds.
+    remaining = (args.shell_budget_seconds - BUDGET_MARGIN_SECONDS - (time.monotonic() - started)
+                 if args.shell_budget_seconds else None)
+    if remaining is not None and remaining < UPDATE_REQUEST_MIN_SECONDS:
+        journal.skip("db-update", "shell budget exhausted before the update request")
         print("=== safe_apply: загрузка выполнена, обновление БД НЕ запускалось; следующий apply потребует "
               "сверки (--resolve-unknown-outcome) ===")
         return BUDGET_EXIT
-    journal.start("db-update", STAGE_TIMEOUT_SECONDS)
-    update_exit = run_skill("db-update", ps_args_update, skills_dir)
-    update_outcome = journal.finish(update_exit, LAST_STAGE_SIGNAL)
-    if update_outcome in ("failed_no_signal", "unconfirmed_without_launch") and update_exit == 0:
-        update_exit = 1
-    if update_exit == STAGE_TIMEOUT_EXIT:
-        print("=== safe_apply: update — исход неизвестен; загрузка выполнена, обновление БД не подтверждено ===")
+    try:
+        stage, token = request_update(journal, project_root_path, task, db, plan_files)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: запрос обновления не записан: {redact(str(exc))}; обновление БД не запускалось", file=sys.stderr)
         return UNRESOLVED_EXIT
-    if update_exit != 0:
-        print("=== safe_apply: update завершился с ошибкой ===")
-        print("Восстановление — ручная процедура (внешний backup).")
-        return 1
-
-    # 8. Were the files changed while the stages ran? The platform may have read either version.
-    again_raw, _ = read_snapshot(project_root_path, scope_paths(task, plan_files))
-    moved = sorted(k for k in snap_raw if again_raw.get(k) != snap_raw[k])
-    if moved:
-        journal.run["sources_changed_during_apply"] = moved
-        journal._save()
-        print(f"ERROR: во время apply изменились {', '.join(moved)}: загружена может быть любая версия. "
-              "Evidence для помещения не записано. Верните проверенную версию или пройдите повторный "
-              "review, затем повторите apply.", file=sys.stderr)
-        return 1
-
-    if db.get("repository", {}).get("enabled"):
-        from repository_support import record_apply
-        try:
-            record_apply(project_root_path, task, db_id, plan_files, config_src,
-                         snapshot={"profile_hash": scope["profile_hash"], "file_hashes": snap_raw},
-                         review_content_hash=reviewed_hash, run_id=journal.run["run_id"])
-        except (OSError, ValueError) as exc:
-            print(f"ERROR: БД уже обновлена, но запись evidence не удалась: {exc}. "
-                  "Не повторять apply автоматически; помещение требует диагностики.", file=sys.stderr)
-            return 1
-
-    print(f"\n=== safe_apply: apply выполнен успешно (load-xml + update) ===")
-    return 0
+    run_id = journal.run["run_id"]
+    print(f"\n=== safe_apply: этап 'db-update' ПЕРЕДАН фоновому исполнителю (run {run_id}, лимит обновления "
+          f"{stage['timeout_seconds']} с) — до записи итога исход неизвестен ===", flush=True)
+    try:
+        _spawn_update_runner(project_root_path, task, db_id, run_id, token)
+    except OSError as exc:
+        # no runner exists: poison the claim so none can start later, then record the known non-launch
+        _claim(project_root_path / stage["runner_dir"], "apply: runner could not be started")
+        _record_not_started(journal.path, run_id, stage["request_id"], f"runner could not be started: {exc}")
+        print(f"ERROR: фоновый исполнитель обновления не запущен: {redact(str(exc))}", file=sys.stderr)
+        return UNRESOLVED_EXIT
+    # from here on the runner owns the journal of this run: this call only reads it
+    wait = (remaining if remaining is not None else stage_limit)
+    state, run, stage = wait_update(project_root_path, task, db_id, run_id, wait)
+    return report_update(project_root_path, task, db_id, db, state, run, stage)
 
 
 if __name__ == "__main__":

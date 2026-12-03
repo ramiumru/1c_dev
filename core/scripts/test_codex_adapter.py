@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Codex real-installer regressions; --source-only checks source contracts on Linux.
 
-The clean-install test runs the installed validate.py --skip-smoke. The four heavy
-regression suites (apply-batch, confirm-applied, review-binding, repository) are
+The clean-install test runs the installed validate.py --skip-smoke. The heavy
+regression suites (apply-batch, confirm-applied, review-binding, repository,
+update-detached) are
 skipped there only after the test proves that the installed copies of every script
 and every skill script are byte-identical to the sources and that the Codex layout
 resolves skills to .agents/skills. The source validate.py runs those suites on the
@@ -25,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PWSH = shutil.which('pwsh') or shutil.which('powershell')
 
 # Suites the source validate.py already runs on the same bytes; see module docstring.
-DUPLICATED_SUITES = ('apply-batch', 'confirm-applied', 'review-binding', 'repository')
+DUPLICATED_SUITES = ('apply-batch', 'confirm-applied', 'review-binding', 'repository', 'update-detached')
 # Measured: the installed validate.py --skip-smoke takes about 20 s without the
 # duplicated suites and about 260 s with them (Linux, 2 CPU).
 NESTED_VALIDATE_TIMEOUT = 120
@@ -217,7 +218,8 @@ class BoundsTests(unittest.TestCase):
         for name, check in (('apply-batch', 'check_apply_batch_regressions'),
                             ('confirm-applied', 'check_confirm_applied_regressions'),
                             ('review-binding', 'check_review_binding_regressions'),
-                            ('repository', 'check_repository_regressions')):
+                            ('repository', 'check_repository_regressions'),
+                            ('update-detached', 'check_update_detached_regressions')):
             self.assertIn(f'suite("{name}", {check})', source)
             self.assertNotIn(f'    {check}(rep)\n', source)
 

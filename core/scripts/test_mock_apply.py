@@ -139,6 +139,7 @@ def create_fake_skills(tdpath: Path, exit_codes: dict) -> Path:
         runner_script = f'''# Fake runner for {skill_name}
 # HARNESS_STAGE_PROTOCOL: 1
 # HARNESS_LOAD_FINISH_SIGNAL: 1
+# HARNESS_UPDATE_FINISH_SIGNAL: 1
 if ($env:HARNESS_STAGE_MARKER) {{ [System.IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }}
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.Encoding]::UTF8

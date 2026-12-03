@@ -69,6 +69,9 @@ permission:
     "py -3 scripts/safe_apply.py *--resolve-unknown-outcome*": deny
     "python scripts/safe_apply.py *--baseline*": deny
     "py -3 scripts/safe_apply.py *--baseline*": deny
+    # internal command of the detached update runner (token-gated in the script as well)
+    "python scripts/safe_apply.py *--run-update-job*": deny
+    "py -3 scripts/safe_apply.py *--run-update-job*": deny
   task: deny
   webfetch: deny
   websearch: deny

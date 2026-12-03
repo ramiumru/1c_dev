@@ -254,12 +254,14 @@ def _runner_command(root, db, operation, objects, log, version, timeout, keep_lo
     return args
 
 
-def execute(root, db_id, operation, objects, task, summary='', explicit_comment='', intent='', dry_run=False, existing_change=False, task_ref='', title='', description='', version=None, background=False, refresh_of=None, operator=None):
+def execute(root, db_id, operation, objects, task, summary='', explicit_comment='', intent='', dry_run=False, existing_change=False, task_ref='', title='', description='', version=None, background=False, refresh_of=None, operator=None, config=None):
+    """`config`: the parsed profile snapshot a caller already admitted (safe_apply's lock-refresh);
+    None reads the live registry (standalone commands, unchanged)."""
     root = Path(root).resolve()
     if existing_change and operator is None and operation == 'commit':
         # library callers too: an explicit standalone publication needs the operator's record
         raise ValueError('repository: --existing-change requires the operator confirmation record')
-    db = profile(root, db_id, operation)
+    db = profile(root, db_id, operation, config=config)
     objects = object_names(objects)
     if background and operation not in READ_OPS:
         # a mutation with an unknown outcome must not outlive the caller's attention
@@ -788,21 +790,24 @@ class database_hold:
         return False
 
 
-def before_apply(root, db_id, task, files, config_src, dry_run):
-    config = read_json(Path(root) / '.v8-project.json')
+def before_apply(root, db_id, task, files, config_src, dry_run, config=None):
+    """Lock-refresh before a load. `config`: the profile snapshot safe_apply admitted — the check,
+    the refresh basis and the repo-ops arguments all come from it; None reads the live registry."""
+    if config is None:
+        config = read_json(Path(root) / '.v8-project.json')
     matches = [d for d in config.get('databases', []) if d.get('id') == db_id]
     if len(matches) != 1:
         raise ValueError('repository: ambiguous database id')
     if not matches[0].get('repository', {}).get('enabled'):
         return
-    db = profile(root, db_id, 'lock')
+    db = profile(root, db_id, 'lock', config=config)
     objects = required_objects(config_src, files)
     if not objects:
         raise ValueError('repository: no existing mutable object scope could be derived for apply')
     prior = confirmed_lock_basis(root, task, db, objects)
     if dry_run:
         print('repository: prepared scope checked; live locks are NOT refreshed in dry-run')
-    elif execute(root, db_id, 'lock', objects, task, intent='prepare', refresh_of=prior) != 0:
+    elif execute(root, db_id, 'lock', objects, task, intent='prepare', refresh_of=prior, config=config) != 0:
         raise ValueError('repository: lock refresh failed; apply blocked')
 
 

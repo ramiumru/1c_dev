@@ -28,6 +28,7 @@ FAKE_SKILL = r'''param(
   [string]$Mode, [string]$Files, [string]$Extension, [string]$OutputFile)
 # HARNESS_STAGE_PROTOCOL: 1
 # HARNESS_LOAD_FINISH_SIGNAL: 1
+# HARNESS_UPDATE_FINISH_SIGNAL: 1
 if ($env:HARNESS_STAGE_MARKER) { [IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'ack') }
 $name = Split-Path -Leaf $PSCommandPath
 if ($env:HARNESS_STAGE_MARKER) { [IO.File]::WriteAllText($env:HARNESS_STAGE_MARKER, 'platform-started') }
@@ -129,7 +130,7 @@ class EntryPointTests(Fixture):
         import review_fingerprint  # guard is a fixture; safe_apply still checks the reviewed snapshot
         review = self.root / 'pilot-control/TASK-DEMO/review.md'
         review.parent.mkdir(parents=True, exist_ok=True)
-        review.write_text('```yaml\ncontent_hash: ' + review_fingerprint.compute(self.root, [PLAN]) + '\n```\n', encoding='utf-8')
+        review.write_text('```yaml\nverdict: approved\ncontent_hash: ' + review_fingerprint.compute(self.root, [PLAN]) + '\n```\n', encoding='utf-8')
         self.env = patch.dict(os.environ, {'PWSH': shutil.which('pwsh') or shutil.which('powershell'),
                                            'V8_CAPTURE_DIR': str(self.capture)})
         self.env.start()

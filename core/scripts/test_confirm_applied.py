@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import safe_apply
+import test_apply_batch
 import repository_support
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -272,7 +273,8 @@ class ConfirmAppliedTests(unittest.TestCase):
         import safe_repository
         # real interrupted apply: load confirmed, UpdateDBCfg applied the change, shell timeout killed it
         with patch.object(safe_repository, 'before_apply', return_value=None), \
-             patch.object(safe_apply, 'stage_timeout_seconds', return_value=3):
+             patch.object(safe_apply, 'stage_timeout_seconds', return_value=3), \
+             test_apply_batch.lose_update_runner():
             code, output = self.run_safe_apply(update='hang_applied', hang_seconds='5')
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
         with self.assertRaisesRegex(ValueError, 'unfinished apply'):

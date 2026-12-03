@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import repository_support as support
+import test_apply_batch
 import safe_repository as runner
 
 # --existing-change is an operator step (operator_confirm.py); library calls carry its record
@@ -26,7 +27,7 @@ class RepositoryTests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
         self.db = {'id': 'test', 'type': 'file', 'path': str(self.root / 'fake-db'),
-                   'environment': 'test', 'allow_apply': True, 'configSrc': 'projects/pet/src',
+                   'environment': 'test', 'allow_apply': True, 'password_mode': 'none', 'configSrc': 'projects/pet/src',
                    'repository': {'enabled': True, 'path': 'tcp://fake.invalid/dev', 'environment': 'dev',
                                   'allow_write': True, 'binding_confirmed': True,
                                   'username_env': 'TEST_REPO_LOGIN', 'password_env': 'TEST_REPO_PASSWORD'}}
@@ -908,7 +909,7 @@ class PowerShellRepositoryTests(unittest.TestCase):
         import review_fingerprint  # guard is a fixture here; safe_apply still checks the reviewed snapshot
         review = self.root / 'pilot-control' / self.task / 'review.md'
         review.parent.mkdir(parents=True, exist_ok=True)
-        review.write_text('```yaml\ncontent_hash: ' + review_fingerprint.compute(self.root, [plan_file]) + '\n```\n',
+        review.write_text('```yaml\nverdict: approved\ncontent_hash: ' + review_fingerprint.compute(self.root, [plan_file]) + '\n```\n',
                           encoding='utf-8')
 
     def _prepare(self, mode='ok'):
@@ -918,12 +919,15 @@ class PowerShellRepositoryTests(unittest.TestCase):
     def _safe_apply(self, mode, plan_file=None):
         import safe_apply
         self._plan(plan_file)
+        update = self.root / '.agents/skills/db-update/scripts/db-update.ps1'  # checked before the load
+        update.parent.mkdir(parents=True, exist_ok=True)
+        update.write_text('# HARNESS_STAGE_PROTOCOL: 1\n# HARNESS_UPDATE_FINISH_SIGNAL: 1\n', encoding='utf-8')
         loaded = []
         argv = ['safe_apply.py', '--task', self.task, '--db', 'test', '--project-root', str(self.root)]
         with patch.dict(os.environ, {'REPO_FAKE_MODE': mode}), patch.object(sys, 'argv', argv), \
              patch.object(safe_apply, 'run_guard', return_value=0), \
              patch.object(safe_apply, 'run_skill', side_effect=lambda name, *a: loaded.append(name) or 0), \
-             patch.object(support, 'record_apply', return_value=None):
+             patch.object(support, 'record_apply', return_value=None), test_apply_batch.inline_update_runner():
             code = safe_apply.main()
         return code, loaded
 
