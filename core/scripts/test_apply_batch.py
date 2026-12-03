@@ -12,6 +12,7 @@ No real 1C platform is started.
 """
 import io
 import json
+import time
 import os
 import shutil
 import sys
@@ -47,6 +48,10 @@ mode = os.environ.get('FAKE_V8_' + stage.upper(), 'ok')
 if mode == 'hang':
     time.sleep(30)
 time.sleep(float(os.environ.get('FAKE_V8_' + stage.upper() + '_SLEEP', '0')))
+linger = os.environ.get('FAKE_V8_' + stage.upper() + '_LINGER')
+if linger:  # a descendant outlives the platform and keeps the inherited stdout/stderr open
+    import subprocess
+    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(%s)' % float(linger)], start_new_session=True)
 creds = [os.environ.get(n, '') for n in ('DEMO_DB_PASSWORD', 'DEMO_REPO_USER', 'DEMO_REPO_PASSWORD')]
 leak = ['credentials: ' + ' | '.join(creds), 'joined: ' + ''.join(creds), 'argv: ' + ' '.join(args)]
 lines = {'ok': [], 'repo_conn': ['Соединение с хранилищем конфигурации не установлено'],
@@ -363,6 +368,18 @@ class ApplyBatchTests(unittest.TestCase):
         code, output = self.apply()
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
         self.assertIn('обновление БД не подтверждено (not_started)', output)
+
+    def test_inherited_output_handles_do_not_lose_a_finished_load(self):
+        """Windows pilot TASK-123125847: the platform finished (/DumpResult 0) but the stage waited for
+        the inherited stdout/stderr of a lingering descendant until its limit -> unknown/124."""
+        started = time.monotonic()
+        with patch.object(safe_apply, 'stage_timeout_seconds', return_value=60):
+            code, output = self.apply(load_linger='90')
+        load = self.journal()['runs'][-1]['stages'][0]
+        self.assertEqual((load['name'], load['outcome'], load['signal']), ('db-load-xml', 'succeeded', 'platform-finished'),
+                         output)
+        self.assertEqual(code, 0, output)
+        self.assertLess(time.monotonic() - started, 55)   # did not wait for the descendant's handles
 
     def test_shell_budget_caps_stage_timeout(self):
         seen = []

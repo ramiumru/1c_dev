@@ -309,11 +309,115 @@ BUDGET_MARGIN_SECONDS = 20  # journal writes, output and process exit after the 
 # before, the journal kept "started"). The update runs in a runner detached from the agent shell;
 # the shell budget bounds only how long one call WAITS, the update has its own limit.
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 14400  # profile: apply_update_timeout_seconds (60..86400)
+# --- Kept load (pilot TASK-123125847: the platform finished, the shell waited on inherited output
+# handles until its 540 s limit, the journal got unknown/124 without reading the signal). The load
+# runs under stage_keeper.py: output to files, wait on the PowerShell process, its own platform limit,
+# result.json in the run's stage directory. The shell only waits (stage limit / shell budget).
+DEFAULT_LOAD_TIMEOUT_SECONDS = 3600     # profile: apply_load_timeout_seconds (60..86400)
+KEEPER_DIR = None                       # set for the load stage: the run's stage directory
+KEEPER_LIMIT = DEFAULT_LOAD_TIMEOUT_SECONDS
 UPDATE_LAUNCH_GRACE_SECONDS = 120       # a requested update that no runner claimed by then never starts
 UPDATE_REQUEST_MIN_SECONDS = 15         # shell budget left to request the update and start its runner
 UPDATE_RUNNING_EXIT = 8                 # the update runs on; ask --apply-status
 STATUS_WAIT_LIMIT_SECONDS = 540         # one --apply-status call must fit the agent shell limit
 JOURNAL_MUTEX_WAIT_SECONDS = 30
+
+
+def load_timeout_seconds(db: dict) -> int:
+    """Limit of the kept load on the platform side — independent of how long the shell waits."""
+    value = db.get("apply_load_timeout_seconds", DEFAULT_LOAD_TIMEOUT_SECONDS)
+    if type(value) is not int or not 60 <= value <= 86400:
+        raise ValueError("apply_load_timeout_seconds must be an integer 60..86400")
+    return value
+
+
+def load_stage_dir(root: Path, task: str, run_id: str) -> Path:
+    return root / "pilot-control" / task / "stage-runs" / run_id / "db-load-xml"
+
+
+def load_keeper_state(root: Path, stage: dict) -> dict:
+    """What the kept load of a stage left: {"alive": bool, "result": dict|None}. Reads only."""
+    rel = (stage or {}).get("keeper_dir")
+    if not rel:
+        return {"alive": False, "result": None}
+    folder = root / rel
+    alive = False
+    if (folder / "keeper.alive").exists():
+        try:
+            with FileLock(folder / "keeper.alive", 0):
+                alive = False
+        except Busy:
+            alive = True
+    result = None
+    try:
+        result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    return {"alive": alive, "result": result}
+
+
+def _spawn_keeper(job: dict, env: dict) -> None:
+    """Start stage_keeper.py detached from the shell (as the update runner); the job goes on stdin,
+    never on a command line or into a file (the arguments carry the user name)."""
+    cmd = [sys.executable, str(Path(__file__).resolve().parent / "stage_keeper.py")]
+    kwargs = dict(cwd=job.get("cwd") or None, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL, close_fds=True, env=env)
+    if os.name == "nt":
+        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        try:
+            proc = subprocess.Popen(cmd, creationflags=flags | 0x01000000, **kwargs)  # + CREATE_BREAKAWAY_FROM_JOB
+        except OSError:
+            proc = subprocess.Popen(cmd, creationflags=flags, **kwargs)
+    else:
+        proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+    proc.stdin.write(json.dumps(job).encode("utf-8"))
+    proc.stdin.close()
+    _DETACHED.append(proc)
+
+
+def _run_kept(skill_name: str, cmd: list, env: dict) -> int:
+    """The load under stage_keeper.py; this call waits at most STAGE_TIMEOUT_SECONDS for result.json."""
+    global LAST_STAGE_SIGNAL
+    folder = Path(KEEPER_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "keeper.request").write_text(_utc_now(), encoding="utf-8")
+    job = {"cmd": cmd, "cwd": SKILL_CWD, "dir": str(folder), "limit": KEEPER_LIMIT, "marker": STAGE_MARKER}
+    try:
+        _spawn_keeper(job, env)
+    except OSError as exc:
+        print(f"ERROR: хранитель стадии не запущен: {redact(str(exc))} — платформа не запускалась", file=sys.stderr)
+        LAST_STAGE_SIGNAL = "incompatible"
+        return 2
+    end = time.monotonic() + STAGE_TIMEOUT_SECONDS
+    result = None
+    while time.monotonic() < end:
+        try:
+            result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+            break
+        except (OSError, ValueError):
+            time.sleep(0.2)
+    for name, stream in (("stdout.log", sys.stdout), ("stderr.log", sys.stderr)):
+        try:
+            text = (folder / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        if text:
+            print(redact(text), end="" if text.endswith("\n") else "\n", file=stream)
+    if result is None:
+        marker = Path(STAGE_MARKER) if STAGE_MARKER else None
+        seen = marker.read_text(encoding="utf-8-sig", errors="replace").strip() if marker and marker.exists() else ""
+        LAST_STAGE_SIGNAL = seen if seen in ("ack", "platform-started", "platform-finished") else "missing"
+        print(f"\n=== safe_apply: этап '{skill_name}' запущен, ЗАВЕРШЕНИЕ НЕ ПОДТВЕРЖДЕНО за {STAGE_TIMEOUT_SECONDS} с "
+              f"ожидания (сигнал сейчас: {LAST_STAGE_SIGNAL}). Платформа работает под хранителем стадии (лимит {KEEPER_LIMIT} с); "
+              f"её итог сохранится в {folder.relative_to(Path(SKILL_CWD)) if SKILL_CWD else folder}/result.json "
+              "этого прогона. Автоматический повтор не выполняется. ===", flush=True)
+        return STAGE_TIMEOUT_EXIT
+    LAST_STAGE_SIGNAL = result.get("signal") or "missing"
+    if result.get("timed_out"):
+        print(f"\n=== safe_apply: этап '{skill_name}': лимит платформы {KEEPER_LIMIT} с исчерпан — PowerShell "
+              "остановлен, исход неизвестен ===", flush=True)
+        return STAGE_TIMEOUT_EXIT
+    return int(result.get("exit", 2))
 
 
 def update_timeout_seconds(db: dict) -> int:
@@ -1031,7 +1135,8 @@ def settle_update(root: Path, task: str, db_id: str, db: dict, run: dict, stage:
         try:
             record_apply(root, task, db_id, plan, str(db.get("configSrc")),
                          snapshot={"profile_hash": scope.get("profile_hash"), "file_hashes": scope.get("file_hashes")},
-                         review_content_hash=scope.get("review_content_hash", ""), run_id=run.get("run_id"))
+                         review_content_hash=scope.get("review_content_hash", ""), run_id=run.get("run_id"),
+                         load_confirmation=current.get("load_confirmation"))
         except (OSError, ValueError) as exc:
             print(f"ERROR: БД обновлена, но запись evidence не удалась: {redact(str(exc))}. "
                   "Не повторять apply автоматически; помещение требует диагностики.", file=sys.stderr)
@@ -1126,8 +1231,15 @@ def apply_status(root: Path, task: str, db_id: str, db: dict, wait_seconds: int)
     run_id = run["run_id"]
     if not _update_stage(run):
         state, load = run_phase_state(root, db_id, run)
+        keeper = load_keeper_state(root, load) if load else {"alive": False, "result": None}
+        if keeper["alive"] and state != "running":
+            state = "running"                   # the kept load still runs after its shell stopped waiting
         print(json.dumps({"run_id": run_id, "state": state, "phase": "load",
-                          "load_outcome": load.get("outcome") if load else None}, ensure_ascii=False))
+                          "load_outcome": load.get("outcome") if load else None,
+                          "load_keeper": {"alive": keeper["alive"], "result": keeper["result"]}}, ensure_ascii=False))
+        if state == "unknown" and not keeper["alive"]:
+            print("  продолжение без повторной загрузки: safe_apply.py --task "
+                  f"{task} --db {db_id} --continue-run (сверка основной конфигурации, затем UpdateDBCfg один раз)")
         if run.get("resolution"):
             print(f"=== safe_apply: прогон {run_id} закрыт оператором; обновление не запускалось ===")
             return UNRESOLVED_EXIT
@@ -1402,11 +1514,17 @@ def legacy_scope(root: Path, task: str, run: dict, repo_db: dict, objects: list[
 
 
 def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str, journal, pending, args,
-                    stage_budget) -> int:
+                    stage_budget, mode: str = "confirm", admitted_profile: str = "", started: float = None) -> int:
+    """mode confirm: --confirm-applied (closes a run whose load is confirmed; update not repeated).
+    mode continue: --continue-run (a run whose load outcome is unknown: the load is confirmed on the
+    main configuration, then UpdateDBCfg runs once under the same run_id; no second load)."""
     global STAGE_TIMEOUT_SECONDS
+    label = "continue-run" if mode == "continue" else "confirm-applied"
 
     def block(msg: str) -> int:
-        print(f"ERROR confirm-applied: {msg}. Подтверждение не записано; помещение остаётся заблокированным.",
+        print(f"ERROR {label}: {msg}. "
+              + ("Продолжение не записано, обновление не запускалось; помещение остаётся заблокированным."
+                 if mode == "continue" else "Подтверждение не записано; помещение остаётся заблокированным."),
               file=sys.stderr)
         return UNRESOLVED_EXIT
 
@@ -1414,7 +1532,7 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
         print("ERROR: --confirm-applied и --resolve-unknown-outcome несовместимы", file=sys.stderr)
         return 2
     if not db.get("repository", {}).get("enabled"):
-        print("ERROR: --confirm-applied — только для ИБ с хранилищем (продолжение diff → помещение); "
+        print(f"ERROR: --{label} — только для ИБ с хранилищем (продолжение diff → помещение); "
               "для остальных — --resolve-unknown-outcome и повторный apply", file=sys.stderr)
         return 2
     if not pending:
@@ -1432,7 +1550,27 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
     run = runs[-1]
     stages = {st.get("name"): st for st in run.get("stages", [])}
     load = stages.get("db-load-xml")
-    if not load or load.get("outcome") != "succeeded":
+    if mode == "continue":
+        state = load.get("outcome") if load else "не запускалась"
+        if state not in ("unknown", "started") and not (state == "succeeded" and load.get("confirmed")):
+            return block(f"продолжение — только для прогона с неизвестным исходом загрузки; у прогона "
+                         f"{run.get('run_id')} загрузка: {state}"
+                         + (" (используйте --confirm-applied или --apply-status)" if state == "succeeded" else ""))
+        if "db-update" in stages:
+            return block(f"обновление прогона {run.get('run_id')} уже запрашивалось "
+                         f"({stages['db-update'].get('outcome')}) — второй запуск не выполняется; состояние: --apply-status")
+        keeper = load_keeper_state(root, load)
+        if keeper["alive"]:
+            return block("загрузка ещё выполняется под хранителем стадии — дождитесь её итога (--apply-status)")
+        scope = run.get("scope") or {}
+        if not scope.get("profile_binding") or not scope.get("load_snapshot"):
+            return block("прогон записан без привязки профиля или проверенного снимка — продолжение невозможно, "
+                         "только --resolve-unknown-outcome")
+        if not admitted_profile or admitted_profile != scope["profile_binding"]:
+            return block("профиль базы отличается от профиля, допущенного для загрузки этого прогона")
+        if not (root / scope["load_snapshot"]).is_dir():
+            return block(f"проверенный снимок загрузки {scope['load_snapshot']} не найден")
+    elif not load or load.get("outcome") != "succeeded":
         state = load.get("outcome") if load else "не запускалась"
         return block(f"загрузка прогона {run.get('run_id')} не подтверждена ({state}): основная конфигурация "
                      "могла не получить правку")
@@ -1469,14 +1607,82 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
     except (ValueError, OSError) as exc:
         return block(redact(str(exc)))
     try:
-        return _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
-                             plan_files, files_rel, skills_dir, block, hold)
+        code = _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
+                             plan_files, files_rel, skills_dir, block, hold, mode)
     finally:
         hold.__exit__(None, None, None)
+    if mode != "continue" or code != "continue":
+        return code
+    return _continue_with_update(root, task, db_id, db, journal, run, plan_files, args, started)
+
+
+CONTINUE_METHOD = "main-configuration-verified-after-unknown-load"
+
+
+def _confirm_load(root, run, journal, attempt, basis, lock_basis, config_src, plan_files):
+    """--continue-run: the unknown load of THIS run is confirmed by the point dump of the main
+    configuration (== the reviewed snapshot the run loaded); the keeper's result, when present,
+    is recorded as well. The stage keeps its original outcome next to the confirmation."""
+    load = [st for st in run.get("stages", []) if st.get("name") == "db-load-xml"][-1]
+    keeper = load_keeper_state(root, load)["result"]
+    proves_end = bool(keeper) and keeper.get("exit") == 0 and keeper.get("signal") == "platform-finished" \
+        and not keeper.get("timed_out")
+    confirmation = {
+        "method": CONTINUE_METHOD, "run_id": run.get("run_id"), "verified_at": attempt["finished_at"],
+        "evidence": attempt["evidence"], "scope_basis": basis,
+        "lock_basis": str(Path(lock_basis).relative_to(root)).replace("\\", "/"),
+        "keeper_result": ({k: keeper.get(k) for k in ("exit", "signal", "timed_out", "finished_at")}
+                          if keeper else None),
+        "keeper_proves_platform_end": proves_end,
+        "checks": ["no process refers to the infobase", "profile == run's profile_binding", "scope and capture",
+                   "review content == run's review", "task files == the run's verified snapshot",
+                   "main configuration (point dump of task objects) == verified snapshot"]}
+    if load.get("outcome") != "succeeded":
+        load["original_outcome"], load["original_exit"] = load.get("outcome"), load.get("exit")
+    load.update(outcome="succeeded", confirmed=confirmation)
+    run["load_confirmation"] = confirmation
+    journal.run = run
+    journal._save()
+    snapshot = (run.get("scope") or {}).get("load_snapshot")
+    if snapshot and not str(run.get("load_snapshot_state", "")).startswith("removed"):
+        settle_load_snapshot(journal, root, config_src, root / snapshot, "succeeded", plan_files)
+    print(f"=== safe_apply: загрузка прогона {run.get('run_id')} подтверждена по основной конфигурации "
+          f"({CONTINUE_METHOD}{'; хранитель стадии: exit 0, platform-finished' if proves_end else ''}) ===")
+    return "continue"
+
+
+def _continue_with_update(root, task, db_id, db, journal, run, plan_files, args, started) -> int:
+    """UpdateDBCfg of the SAME run, requested once (the run has no db-update stage), through the
+    detached update runner; apply.json only after its confirmed outcome (settle_update)."""
+    journal.run = run
+    remaining = (args.shell_budget_seconds - BUDGET_MARGIN_SECONDS - (time.monotonic() - started)
+                 if args.shell_budget_seconds and started is not None else None)
+    if remaining is not None and remaining < UPDATE_REQUEST_MIN_SECONDS:
+        print("=== safe_apply: загрузка подтверждена, но бюджета оболочки не хватает на запрос обновления; "
+              "повторите --continue-run (обновление ещё не запрашивалось) ===")
+        return BUDGET_EXIT
+    try:
+        stage, token = request_update(journal, root, task, db, plan_files)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"ERROR: запрос обновления не записан: {redact(str(exc))}; обновление БД не запускалось", file=sys.stderr)
+        return UNRESOLVED_EXIT
+    run_id = run["run_id"]
+    print(f"=== safe_apply: продолжение прогона {run_id}: UpdateDBCfg передан фоновому исполнителю "
+          f"(лимит {stage['timeout_seconds']} с), LoadConfigFromFiles не повторяется ===", flush=True)
+    try:
+        _spawn_update_runner(root, task, db_id, run_id, token)
+    except OSError as exc:
+        _claim(root / stage["runner_dir"], "continue-run: runner could not be started")
+        _record_not_started(journal.path, run_id, stage["request_id"], f"runner could not be started: {exc}")
+        print(f"ERROR: фоновый исполнитель обновления не запущен: {redact(str(exc))}", file=sys.stderr)
+        return UNRESOLVED_EXIT
+    wait = remaining if remaining is not None else stage_timeout_seconds(db)
+    state, run, stage = wait_update(root, task, db_id, run_id, wait)
+    return report_update(root, task, db_id, db, state, run, stage)
 
 
 def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
-                  plan_files, files_rel, skills_dir, block, hold) -> int:
+                  plan_files, files_rel, skills_dir, block, hold, mode="confirm"):
     global STAGE_TIMEOUT_SECONDS
     # 4. profile, scope and capture
     try:
@@ -1517,8 +1723,11 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
             return block(review_error)
     except (ValueError, OSError) as exc:
         return block(redact(str(exc)))
+    if mode == "continue" and current["file_hashes"] != (run.get("scope") or {}).get("file_hashes"):
+        return block("файлы задачи отличаются от проверенного снимка, загруженного этим прогоном")
     if args.dry_run:
-        print("=== safe_apply: --dry-run — проверки confirm-applied пройдены, платформа не запускалась ===")
+        print(f"=== safe_apply: --dry-run — проверки {'continue-run' if mode == 'continue' else 'confirm-applied'} "
+              "пройдены, платформа не запускалась ===")
         return 0
     # 5. actual state of the infobase (read-only platform steps)
     from datetime import datetime, timezone
@@ -1596,6 +1805,8 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
         journal._save()
         return block("во время сверки изменились " + (", ".join(moved) if moved else "профиль базы/хранилища")
                      + ": сверенный снимок больше не текущий")
+    if mode == "continue":
+        return _confirm_load(root, run, journal, attempt, basis, lock_basis, config_src, plan_files)
     # 7. evidence first (bound to the verified snapshot), then the journal resolution
     confirmation = {"method": CONFIRM_METHOD, "run_id": run.get("run_id"),
                     "verified_at": attempt["finished_at"], "evidence": attempt["evidence"],
@@ -1656,9 +1867,18 @@ def run_skill(skill_name: str, ps_args: list[str], skills_dir: Path) -> int:
     print(f"  script: {skill_script}")
     print(f"  args: {redact(' '.join(ps_args))}", flush=True)
     try:
+        if KEEPER_DIR:
+            code = _run_kept(skill_name, cmd, env)
+            if code == STAGE_TIMEOUT_EXIT:
+                return code
+            r = subprocess.CompletedProcess(cmd, code, "", "")
+            r.kept = True
+        else:
+            r = None
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=STAGE_TIMEOUT_SECONDS, cwd=SKILL_CWD, env=env)
+            if r is None:
+                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                   timeout=STAGE_TIMEOUT_SECONDS, cwd=SKILL_CWD, env=env)
         except subprocess.TimeoutExpired as exc:
             for chunk in (exc.stdout, exc.stderr):
                 if chunk:
@@ -1671,7 +1891,7 @@ def run_skill(skill_name: str, ps_args: list[str], skills_dir: Path) -> int:
             print(r.stdout, end="")
         if r.stderr:
             print(r.stderr, end="", file=sys.stderr)
-        if STAGE_MARKER:
+        if STAGE_MARKER and not getattr(r, "kept", False):
             marker = Path(STAGE_MARKER)
             content = marker.read_text(encoding="utf-8-sig", errors="replace").strip() if marker.exists() else ""
             LAST_STAGE_SIGNAL = content if content in ("ack", "platform-started", "platform-finished") else "missing"
@@ -1736,6 +1956,10 @@ def _main(held: list) -> int:
     parser.add_argument("--verify-timeout-seconds", type=int, default=0,
                         help="--confirm-applied: лимит сверки (60..7200 с; по умолчанию = лимит этапа профиля). "
                              "Параметр вызова, а не профиля: профиль и его хеш не меняются")
+    parser.add_argument("--continue-run", action="store_true",
+                        help="продолжить незавершённый прогон, чей исход загрузки неизвестен: подтвердить загрузку "
+                             "по основной конфигурации (точечная выгрузка) и запустить UpdateDBCfg один раз под тем же "
+                             "run_id, без повторной загрузки (ИБ с хранилищем)")
     parser.add_argument("--apply-status", action="store_true",
                         help="состояние обновления БД последнего прогона этой задачи по этой базе; ничего не "
                              "запускает. После подтверждённого обновления записывает evidence (apply.json)")
@@ -1748,7 +1972,8 @@ def _main(held: list) -> int:
                              "stale (guard заблокирует apply)")
     args = parser.parse_args()
     started = time.monotonic()
-    if args.verify_timeout_seconds and (not args.confirm_applied or not 60 <= args.verify_timeout_seconds <= 7200):
+    if args.verify_timeout_seconds and (not (args.confirm_applied or args.continue_run)
+                                        or not 60 <= args.verify_timeout_seconds <= 7200):
         print("ERROR: --verify-timeout-seconds: только с --confirm-applied, 60..7200", file=sys.stderr)
         return 2
     if args.shell_budget_seconds and args.shell_budget_seconds < MIN_STAGE_SECONDS + BUDGET_MARGIN_SECONDS:
@@ -1776,6 +2001,11 @@ def _main(held: list) -> int:
         return 2
     others = (args.dry_run, args.confirm_applied, bool(args.resolve_unknown_outcome), args.baseline != "unknown",
               bool(args.shell_budget_seconds))
+    if args.continue_run and (args.confirm_applied or args.resolve_unknown_outcome or args.apply_status
+                              or args.run_update_job or args.baseline != "unknown"):
+        print("ERROR: --continue-run не сочетается с --confirm-applied/--resolve-unknown-outcome/--apply-status/--baseline",
+              file=sys.stderr)
+        return 2
     if (args.apply_status or args.run_update_job) and (any(others) or (args.apply_status and args.run_update_job)):
         print("ERROR: --apply-status / --run-update-job не сочетаются с другими режимами", file=sys.stderr)
         return 2
@@ -1830,7 +2060,7 @@ def _main(held: list) -> int:
         return apply_status(project_root_path, task, db_id, db, args.wait_seconds)
 
     # 1a. Незавершённый apply: проверяется ДО guard и lock-refresh (платформа не запускается)
-    global STAGE_TIMEOUT_SECONDS, SKILL_CWD, STAGE_MARKER
+    global STAGE_TIMEOUT_SECONDS, SKILL_CWD, STAGE_MARKER, KEEPER_DIR, KEEPER_LIMIT
     # one apply per database at a time: held until this process exits (kernel lock)
     import hashlib
     lock_path = apply_lock_path(project_root_path, db_id)
@@ -1849,6 +2079,7 @@ def _main(held: list) -> int:
         STAGE_TIMEOUT_SECONDS = stage_timeout_seconds(db)
         stage_limit = STAGE_TIMEOUT_SECONDS
         update_timeout_seconds(db)  # before guard, lock-refresh and load: a bad limit starts nothing
+        load_timeout_seconds(db)
         journal = ApplyJournal(project_root_path, task, db_id)
     except (ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -1867,17 +2098,20 @@ def _main(held: list) -> int:
             return OPERATOR_EXIT
     # under the database lock: every task's journal of this workspace counts
     pending = unresolved_for_database(project_root_path, db_id)
-    if pending and (args.confirm_applied or args.resolve_unknown_outcome):
+    if pending and (args.confirm_applied or args.resolve_unknown_outcome or args.continue_run):
         # read-only before any attestation: a living runner blocks closing the run. Poisoning an
         # unclaimed request happens only inside ApplyJournal.resolve (after the attestation);
         # --confirm-applied never poisons, so it also waits while the request can still start.
         for j, run, _why in pending:
-            busy = update_blocker(project_root_path, task, db_id, run, launchable_blocks=bool(args.confirm_applied)) if j else ""
+            busy = update_blocker(project_root_path, task, db_id, run,
+                                  launchable_blocks=bool(args.confirm_applied or args.continue_run)) if j else ""
             if busy:
                 print(f"ERROR: {busy}. Закрытие прогона не записано.", file=sys.stderr)
                 return UPDATE_RUNNING_EXIT
-    if args.confirm_applied:
-        return confirm_applied(project_root_path, task, db_id, db, config_src, journal, pending, args, stage_budget)
+    if args.confirm_applied or args.continue_run:
+        return confirm_applied(project_root_path, task, db_id, db, config_src, journal, pending, args, stage_budget,
+                               mode="continue" if args.continue_run else "confirm",
+                               admitted_profile=admitted_profile, started=started)
     if pending and not args.resolve_unknown_outcome:
         for _journal, run, why in pending:
             print(f"ERROR: незавершённый apply по базе '{db_id}' (задача {run.get('task')}, run {run.get('run_id')}): "
@@ -2051,7 +2285,18 @@ def _main(held: list) -> int:
         journal._save()
         return BUDGET_EXIT
     journal.start("db-load-xml", STAGE_TIMEOUT_SECONDS)
-    load_exit = run_skill("db-load-xml", ps_args_load, skills_dir)
+    # the load runs under the stage keeper: its result stays with this run even when this call
+    # stops waiting (shell budget / stage limit); the platform has its own limit
+    stage_dir = load_stage_dir(project_root_path, task, journal.run["run_id"])
+    KEEPER_DIR, KEEPER_LIMIT = str(stage_dir), load_timeout_seconds(db)
+    STAGE_MARKER = str(stage_dir / "stage.marker")
+    journal.stage.update(keeper_dir=str(stage_dir.relative_to(project_root_path)).replace("\\", "/"),
+                         platform_limit_seconds=KEEPER_LIMIT)
+    journal._save()
+    try:
+        load_exit = run_skill("db-load-xml", ps_args_load, skills_dir)
+    finally:
+        KEEPER_DIR = None
     load_outcome = journal.finish(load_exit, LAST_STAGE_SIGNAL, require_finish=True)
     settle_load_snapshot(journal, project_root_path, config_src, snapshot_dir, load_outcome, plan_files)
     if load_outcome == "unknown" and load_exit != STAGE_TIMEOUT_EXIT:

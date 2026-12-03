@@ -94,6 +94,7 @@ REQUIRED_FILES_SOURCE = [
     "core/sdd/README.md",
     "core/scripts/applier_guard.py",
     "core/scripts/safe_apply.py",
+    "core/scripts/stage_keeper.py",
     "core/scripts/safe_repository.py",
     "core/scripts/repository_support.py",
     "core/scripts/test_repository.py",
@@ -115,6 +116,7 @@ REQUIRED_FILES_SOURCE = [
     "core/scripts/test_v8path.py",
     "core/scripts/test_apply_batch.py",
     "core/scripts/test_update_detached.py",
+    "core/scripts/test_continue_run.py",
     "core/scripts/test_confirm_applied.py",
     "core/scripts/operator_confirm.py",
     "core/scripts/test_operator_confirm.py",
@@ -168,6 +170,7 @@ REQUIRED_FILES_INSTALLED = [
     "specs/README.md",
     "scripts/applier_guard.py",
     "scripts/safe_apply.py",
+    "scripts/stage_keeper.py",
     "scripts/safe_repository.py",
     "scripts/repository_support.py",
     "scripts/test_repository.py",
@@ -189,6 +192,7 @@ REQUIRED_FILES_INSTALLED = [
     "scripts/test_v8path.py",
     "scripts/test_apply_batch.py",
     "scripts/test_update_detached.py",
+    "scripts/test_continue_run.py",
     "scripts/test_confirm_applied.py",
     "scripts/operator_confirm.py",
     "scripts/test_operator_confirm.py",
@@ -897,7 +901,8 @@ CODEX_ADAPTER_TIMEOUT = 360
 
 # Тяжёлые регрессионные наборы, которые вызывающая проверка может пропустить через
 # --skip-suite, если сама доказала, что тот же набор уже прогнан на тех же байтах.
-SKIPPABLE_SUITES = ("apply-batch", "confirm-applied", "review-binding", "repository", "update-detached")
+SKIPPABLE_SUITES = ("apply-batch", "confirm-applied", "review-binding", "repository", "update-detached",
+                    "continue-run")
 
 
 def _timeout_tail(exc: subprocess.TimeoutExpired, limit: int = 3000) -> str:
@@ -980,6 +985,19 @@ def check_apply_batch_regressions(rep: Report) -> None:
         rep.ok("apply-batch: repository connection line blocks update; stage timeout journaled as unknown")
     else:
         rep.error(f"apply-batch: {result.stdout[-1000:]} {result.stderr[-3000:]}")
+
+
+def check_continue_run_regressions(rep: Report) -> None:
+    scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
+    result = subprocess.run([sys.executable, str(scripts / "test_continue_run.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    tail = (result.stdout + result.stderr)[-3000:]
+    if result.returncode != 0:
+        rep.error(f"continue-run: {tail}")
+    elif "OK (skipped" in tail:
+        rep.warn(f"continue-run: тесты пропущены — {tail.strip().splitlines()[-1]}")
+    else:
+        rep.ok("continue-run: kept load result survives the shell; unknown load confirmed on the main configuration, one update, no reload")
 
 
 def check_update_detached_regressions(rep: Report) -> None:
@@ -3876,6 +3894,7 @@ def main() -> int:
     check_v8path_regressions(rep)
     suite("apply-batch", check_apply_batch_regressions)
     suite("update-detached", check_update_detached_regressions)
+    suite("continue-run", check_continue_run_regressions)
     suite("confirm-applied", check_confirm_applied_regressions)
     check_operator_steps(rep)
     suite("review-binding", check_review_binding_regressions)
