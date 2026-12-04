@@ -1538,10 +1538,15 @@ def normalized_text_hash(path: Path):
     return hashlib.sha256(_normalize(path.read_bytes())).hexdigest()
 
 
-def compare_verified_files(source_hashes: dict, config_src: str, evidence: Path, files_rel: list[str]) -> list[dict]:
+def compare_verified_files(source_hashes: dict, config_src: str, evidence: Path, files_rel: list[str],
+                           source_blobs: dict = None) -> list[dict]:
     """source_hashes: normalised hashes of the snapshot taken BEFORE the platform check,
     keyed by project-relative path — the dumps are compared with that snapshot, not with
-    whatever the source files contain at comparison time."""
+    whatever the source files contain at comparison time. source_blobs: the bytes of that same
+    read; an .xml dump whose normalised hash differs is then compared by xml_equivalence, which
+    allows only CRLF/LF and the spaces/tabs of indentation between elements of element-only
+    content; everything else, and anything it cannot confirm, is a difference. Called only after
+    verification_failure found the dump complete."""
     prefix = config_src.replace("\\", "/").rstrip("/") + "/"
     rows = []
     for rel in files_rel:
@@ -1551,8 +1556,54 @@ def compare_verified_files(source_hashes: dict, config_src: str, evidence: Path,
         row = {"file": rel, "source": source_hashes.get(prefix + rel),
                "main": normalized_text_hash(evidence / "main" / rel)}
         row["equal"] = bool(row["source"]) and row["source"] == row["main"]
+        if row["equal"]:
+            row["equal_by"] = "bytes (BOM/EOL normalised)"
+        elif row["source"] and row["main"] and rel.lower().endswith(".xml") and source_blobs \
+                and (prefix + rel) in source_blobs:
+            from xml_equivalence import equivalent
+            same, reason, stats = equivalent(source_blobs[prefix + rel], (evidence / "main" / rel).read_bytes())
+            row["equal"] = same
+            if same:
+                row["equal_by"] = (f"xml: only indentation ({stats['whitespace']} inter-element runs) "
+                                   f"and line ends ({stats['crlf']} CRLF/LF) differ")
+            else:
+                row["difference"] = reason
         rows.append(row)
     return rows
+
+
+# matched case-insensitively (casefold) against every line of every /Out of the point check
+REPOSITORY_FAILURE_LINES = ("Соединение с хранилищем конфигурации не установлено",
+                            "Ошибка соединения с хранилищем конфигурации", "Не удалось подключиться к хранилищу",
+                            "Ошибка работы с хранилищем конфигурации", "Ошибка аутентификации",
+                            "Идентификация пользователя не выполнена", "Authentication error",
+                            "Authentication failed")
+_FAILURE_MARKERS = tuple(m.casefold() for m in REPOSITORY_FAILURE_LINES)
+
+
+def verification_failure(evidence: Path, report: dict, code: int, signal) -> str:
+    """The precise reason a point check is not complete, '' if the platform side is complete.
+    Checked before (and independently of) the file comparison: a matching XML never makes an
+    incomplete or failed dump acceptable."""
+    if not report:
+        return "verify.json отсутствует или не читается — итог шагов платформы неизвестен"
+    for name in sorted(p.name for p in evidence.glob("*.out.txt")) if evidence.is_dir() else []:
+        try:
+            text = (evidence / name).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if any(marker in line.casefold() for marker in _FAILURE_MARKERS):
+                return f"в /Out ({name}) зафиксирована ошибка подключения: {redact(line.strip())[:200]}"
+    failed = [st for st in report.get("steps") or [] if isinstance(st, dict) and st.get("ok") is False]
+    if report.get("completed") is not True or failed:
+        steps = "; ".join(f"{st.get('step')}: exit {st.get('exit')}, /DumpResult {st.get('dump_result')}, "
+                          f"ok {str(st.get('ok')).lower()}"
+                          for st in report.get("steps") or [] if isinstance(st, dict)) or "шаги не записаны"
+        return f"verify.json: completed={str(report.get('completed')).lower()} ({steps})"
+    if code != 0 or signal != "platform-finished":
+        return f"проверка завершилась с exit {code}, сигнал {signal}"
+    return ""
 
 
 def legacy_scope(root: Path, task: str, run: dict, repo_db: dict, objects: list[str]):
@@ -1826,7 +1877,8 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
         from repository_support import profile as repository_profile, required_objects, confirmed_lock_basis, fingerprint
         repo_db = repository_profile(root, db_id, "commit")
         # the snapshot that the platform check is compared with and that apply.json records
-        snap_raw, snap_norm = read_snapshot(root, scope_paths(task, plan_files))
+        snap_blobs = {}
+        snap_raw, snap_norm = read_snapshot(root, scope_paths(task, plan_files), snap_blobs)
         current = run_scope(root, task, repo_db, config_src, plan_files, file_hashes=snap_raw)
         recorded = run.get("scope")
         if recorded:
@@ -1909,25 +1961,39 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
         return block(f"точечная выгрузка: {why}; 1cv8 мог остаться. База остаётся занятой: убедитесь, что "
                      "Designer по этой базе не работает, затем "
                      f"python scripts/safe_repository.py --reconcile {hold.receipt_file} --reason \"<что проверено>\"")
-    rows = compare_verified_files(snap_norm, config_src, evidence, files_rel)
     report = {}
     try:
         report = json.loads((evidence / "verify.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         pass
+    if not isinstance(report, dict):
+        report = {}
+    # the outcome of the dump is checked BEFORE any dumped file is read or parsed: a failed or
+    # unconfirmed dump is refused whatever the files contain
+    platform_failure = ("" if LAST_STAGE_SIGNAL == "ack"
+                        else verification_failure(evidence, report, code, LAST_STAGE_SIGNAL))
+    rows = ([] if platform_failure or LAST_STAGE_SIGNAL == "ack"
+            else compare_verified_files(snap_norm, config_src, evidence, files_rel, snap_blobs))
     checked = [r for r in rows if "skipped" not in r]
-    complete = (code == 0 and LAST_STAGE_SIGNAL == "platform-finished" and report.get("completed") is True
-                and checked and all(r["equal"] for r in checked))
+    complete = (not platform_failure and code == 0 and LAST_STAGE_SIGNAL == "platform-finished"
+                and report.get("completed") is True and checked and all(r["equal"] for r in checked))
     attempt["files"] = rows
     attempt["state"] = "verified" if complete else "not_verified"
+    if platform_failure:
+        attempt["failure"] = platform_failure
     journal._save()
     if not complete:
+        if LAST_STAGE_SIGNAL == "ack":
+            return block(f"проверка отказала до запуска платформы (exit {code})")
+        if platform_failure:
+            # the dump is not trustworthy: whatever the files show, they confirm nothing
+            return block(f"точечная выгрузка не завершена: {platform_failure}. Совпадение файлов в этом случае "
+                         "ничего не подтверждает")
         for r in checked:
             if not r["equal"]:
                 print(f"  {r['file']}: не совпадает с исходником в основной конфигурации"
-                      f"{' (нет в выгрузке)' if r['main'] is None else ''}", file=sys.stderr)
-        if LAST_STAGE_SIGNAL == "ack":
-            return block(f"проверка отказала до запуска платформы (exit {code})")
+                      f"{' (нет в выгрузке)' if r['main'] is None else ''}"
+                      f"{' — ' + r['difference'] if r.get('difference') else ''}", file=sys.stderr)
         return block("фактическое состояние не подтверждено: каждый файл задачи в основной конфигурации "
                      "должен совпасть со сверенным исходником")
     # 6. the snapshot that passed the check must still be the current state

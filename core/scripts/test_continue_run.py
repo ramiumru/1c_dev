@@ -473,6 +473,67 @@ class ContinueRunTests(base.ConfirmAppliedTests):
         self.assertIn('только для прогона с неизвестным исходом загрузки', output)
         self.assertEqual(self.platform(self.calls(), '/UpdateDBCfg'), [])
 
+    # --- 3b. a matching dump proves nothing when the platform reported a failure -----------------
+    def assert_platform_failure_refused(self, mode, reason, args=('--continue-run',)):
+        before = len(self.calls())
+        code, output = self.run_safe_apply(args, dump=mode)
+        self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
+        self.assertIn('точечная выгрузка не завершена', output)
+        self.assertIn(reason, output)
+        self.assertIn('Совпадение файлов в этом случае ничего не подтверждает', output)
+        self.assertNotIn('не совпадает с исходником', output)        # the precise reason, not a file mismatch
+        new = self.calls()[before:]
+        self.assertEqual(len(self.platform(new, '/DumpConfigToFiles')), 1)
+        self.assertEqual(self.platform(new, '/UpdateDBCfg'), [])
+        self.assertEqual(self.platform(new, '/LoadConfigFromFiles'), [])
+        self.assertIsNone(self.apply_json())
+        attempt = sorted((self.root / 'pilot-control' / TASK / 'apply-verify').glob('*/verify.json'))[-1]
+        dumped = attempt.parent / 'main' / Path(PLAN).relative_to(SRC)
+        self.assertEqual(dumped.read_bytes(), (self.root / PLAN).read_bytes())   # the file itself matched
+        last = self.journal_run()['verifications'][-1]
+        self.assertEqual(last['state'], 'not_verified')
+        self.assertIn(reason, last['failure'])
+        self.assertEqual(last['files'], [])          # the outcome is checked before any file is compared
+        return output, json.loads(attempt.read_text(encoding='utf-8-sig'))
+
+    def test_continue_refused_when_verify_reports_a_repository_connection_failure(self):
+        self.pilot_shaped_run()
+        self.assert_platform_failure_refused('repo_conn', 'ошибка подключения')
+        self.assertEqual(self.load_stage()['outcome'], 'unknown')
+        self.assertNotIn('db-update', [st['name'] for st in self.journal_run()['stages']])
+
+    def test_continue_refused_when_the_dump_did_not_complete(self):
+        self.pilot_shaped_run()
+        self.assert_platform_failure_refused('incomplete', 'completed=false')
+        self.assertEqual(self.load_stage()['outcome'], 'unknown')
+
+    def test_continue_refused_on_an_out_failure_the_skill_did_not_classify(self):
+        self.pilot_shaped_run()
+        self.assert_platform_failure_refused('auth_out', 'Ошибка аутентификации')
+        self.assertEqual(self.load_stage()['outcome'], 'unknown')
+
+    def test_continue_refused_in_the_installer_scenario_of_task_123125847(self):
+        # dump-main: exit 0, /DumpResult 0, file dumped; /Out: "Authentication error!" and the
+        # repository connection line; the skill's report: ok=false, completed=false
+        self.pilot_shaped_run()
+        _, report = self.assert_platform_failure_refused('auth_repo', 'Authentication error!')
+        step = [st for st in report['steps'] if st['step'] == 'dump-main'][0]
+        self.assertEqual((step['exit'], step['dump_result'], step['ok']), (0, 0, False))
+        self.assertIs(report['completed'], False)
+        self.assertEqual(self.load_stage()['outcome'], 'unknown')
+
+    def test_english_authentication_error_any_case_refused_even_when_verify_is_completed(self):
+        self.pilot_shaped_run()
+        _, report = self.assert_platform_failure_refused('auth_en_upper', 'AUTHENTICATION ERROR!')
+        self.assertIs(report['completed'], True)      # the skill missed it; safe_apply does not
+        self.assertEqual(self.load_stage()['outcome'], 'unknown')
+
+    def test_confirm_applied_refused_on_a_connection_failure_with_matching_files(self):
+        self._interrupted_run()
+        self._infobase_state(main=True, db=False)
+        self.assert_platform_failure_refused('repo_conn', 'ошибка подключения', args=('--confirm-applied',))
+        self.assertNotIn('resolution', self.journal_run())
+
     # --- 4. existing recovery stays available -------------------------------------------------
     def test_resolve_still_closes_an_unknown_load(self):
         self.pilot_shaped_run()

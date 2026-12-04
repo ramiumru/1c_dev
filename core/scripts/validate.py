@@ -95,6 +95,8 @@ REQUIRED_FILES_SOURCE = [
     "core/scripts/applier_guard.py",
     "core/scripts/safe_apply.py",
     "core/scripts/stage_keeper.py",
+    "core/scripts/xml_equivalence.py",
+    "core/scripts/test_xml_equivalence.py",
     "core/scripts/safe_repository.py",
     "core/scripts/repository_support.py",
     "core/scripts/test_repository.py",
@@ -171,6 +173,8 @@ REQUIRED_FILES_INSTALLED = [
     "scripts/applier_guard.py",
     "scripts/safe_apply.py",
     "scripts/stage_keeper.py",
+    "scripts/xml_equivalence.py",
+    "scripts/test_xml_equivalence.py",
     "scripts/safe_repository.py",
     "scripts/repository_support.py",
     "scripts/test_repository.py",
@@ -985,6 +989,16 @@ def check_apply_batch_regressions(rep: Report) -> None:
         rep.ok("apply-batch: repository connection line blocks update; stage timeout journaled as unknown")
     else:
         rep.error(f"apply-batch: {result.stdout[-1000:]} {result.stderr[-3000:]}")
+
+
+def check_xml_equivalence_regressions(rep: Report) -> None:
+    scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
+    result = subprocess.run([sys.executable, str(scripts / "test_xml_equivalence.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    if result.returncode == 0:
+        rep.ok("xml-equivalence: only indentation tabs/spaces and CRLF/LF may differ; query, field, order, namespace placement, comments/PIs outside the root, mixed text, UTF-16/DOCTYPE are refused")
+    else:
+        rep.error(f"xml-equivalence: {(result.stdout + result.stderr)[-3000:]}")
 
 
 def check_continue_run_regressions(rep: Report) -> None:
@@ -3895,6 +3909,7 @@ def main() -> int:
     suite("apply-batch", check_apply_batch_regressions)
     suite("update-detached", check_update_detached_regressions)
     suite("continue-run", check_continue_run_regressions)
+    check_xml_equivalence_regressions(rep)
     suite("confirm-applied", check_confirm_applied_regressions)
     check_operator_steps(rep)
     suite("review-binding", check_review_binding_regressions)
