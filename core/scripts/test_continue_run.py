@@ -181,6 +181,94 @@ class ContinueRunTests(base.ConfirmAppliedTests):
         self.assertEqual(code, 0, output)
         self.assert_continued_once(run_id, before)
 
+    # --- 2d. stop between the journaled update request and the runner process -----------------
+    def stop_before_runner(self, grace=None):
+        """--continue-run is interrupted right after the request is journaled, before the runner
+        process exists; the request's token is kept to play the late old runner later."""
+        tokens = []
+
+        def journaled_then_gone(root, task, db_id, run_id, token):
+            tokens.append(token)
+            raise KeyboardInterrupt            # the shell is gone: no runner was started
+        patches = [patch.object(safe_apply, '_spawn_update_runner', side_effect=journaled_then_gone)]
+        if grace is not None:
+            patches.append(patch.object(safe_apply, 'UPDATE_LAUNCH_GRACE_SECONDS', grace))
+        for p in patches:
+            p.start()
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.continue_run()
+        finally:
+            for p in patches:
+                p.stop()
+        return tokens[0]
+
+    def update_stages(self):
+        return [st for st in self.journal_run()['stages'] if st['name'] == 'db-update']
+
+    def test_stop_between_request_and_runner_then_continue_once(self):
+        run_id = self.pilot_shaped_run()
+        snapshot = self.root / self.journal_run()['scope']['load_snapshot']
+        before = len(self.calls())
+        old_token = self.stop_before_runner(grace=0)          # its launch deadline is already over
+        self.assertEqual([st['outcome'] for st in self.update_stages()], ['requested'])
+        self.assertTrue(snapshot.is_dir())                    # kept: the hand-over did not happen
+        self.assertEqual(self.platform(self.calls()[before:], '/UpdateDBCfg'), [])
+        code, output = self.continue_run()
+        self.assertEqual(code, 0, output)
+        new = self.calls()[before:]
+        self.assertEqual(self.platform(self.calls(), '/LoadConfigFromFiles'), [])
+        self.assertEqual(len(self.platform(new, '/UpdateDBCfg')), 1)
+        data = json.loads(safe_apply.journal_path(self.root, TASK, 'demo-test').read_text(encoding='utf-8'))
+        self.assertEqual([r['run_id'] for r in data['runs']], [run_id])
+        stages = self.update_stages()
+        self.assertEqual([st['outcome'] for st in stages], ['not_started', 'succeeded'])
+        self.assertIn('superseded by --continue-run', stages[0]['reason'])
+        self.assertNotEqual(stages[0]['runner_dir'], stages[1]['runner_dir'])
+        self.assertEqual(self.apply_json()['run_id'], run_id)
+        self.assertFalse(snapshot.exists())                   # settled after the runner's fence
+        # the late runner of the abandoned request starts nothing
+        import io
+        from contextlib import redirect_stderr
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(safe_apply.run_update_job(self.root, TASK, 'demo-test', run_id, old_token), 1)
+        self.assertIn('no valid launch token', err.getvalue())
+        self.assertEqual(len(self.platform(self.calls()[before:], '/UpdateDBCfg')), 1)
+        self.assertEqual([st['outcome'] for st in self.update_stages()], ['not_started', 'succeeded'])
+
+    def test_request_that_may_still_start_blocks_the_repeat(self):
+        run_id = self.pilot_shaped_run()
+        old_token = self.stop_before_runner()                 # deadline 120 s ahead: may still start
+        before = len(self.calls())
+        code, output = self.continue_run()
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertIn('может запустить фоновый исполнитель', output)
+        self.assertEqual([st['outcome'] for st in self.update_stages()], ['requested'])
+        self.assertEqual(self.calls()[before:], [])
+        # the late old runner of that request is still the only one allowed: it runs it once
+        import io
+        from contextlib import redirect_stderr
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(safe_apply.run_update_job(self.root, TASK, 'demo-test', run_id, old_token), 0)
+        self.assertEqual(len(self.platform(self.calls()[before:], '/UpdateDBCfg')), 1)
+        code, output = self.continue_run()                    # finished: nothing more to continue
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual(len(self.platform(self.calls()[before:], '/UpdateDBCfg')), 1)
+
+    def test_runner_that_passed_its_fence_blocks_the_repeat(self):
+        run_id = self.pilot_shaped_run()
+        before = len(self.calls())
+        self.stop_before_runner(grace=0)
+        path = safe_apply.journal_path(self.root, TASK, 'demo-test')
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['runs'][-1]['stages'][-1].update(outcome='started', started_at='2026-12-04T00:00:00+00:00')
+        path.write_text(json.dumps(data), encoding='utf-8')   # it may have begun UpdateDBCfg, then died
+        code, output = self.continue_run()
+        self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
+        self.assertIn('мог начать UpdateDBCfg', output)
+        self.assertEqual(self.platform(self.calls()[before:], '/UpdateDBCfg'), [])
+        self.assertEqual([st['outcome'] for st in self.update_stages()], ['started'])
+
     # --- 2c. operator recovery and the load keeper ---------------------------------------------
     def operator(self):
         return {'by': 'operator-terminal', 'action': 'x', 'at': 'y', 'os_user': 'z'}

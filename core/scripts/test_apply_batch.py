@@ -86,7 +86,8 @@ def lose_update_runner(seconds=60):
 
     def spawn(root, task, db_id, run_id, token):
         real(root, task, db_id, run_id, token)
-        run_dir = safe_apply.update_run_dir(Path(root), task, run_id)
+        stage = safe_apply._update_stage(safe_apply._read_run(Path(root), task, db_id, run_id))
+        run_dir = Path(root) / stage['runner_dir']     # one directory per request
         end = _time.monotonic() + seconds
         while _time.monotonic() < end:
             marker = run_dir / 'stage.marker'

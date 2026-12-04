@@ -965,11 +965,13 @@ def request_update(journal, root: Path, task: str, db: dict, plan_files: list):
     import secrets as _secrets
     from datetime import datetime, timezone, timedelta
     run_id = journal.run["run_id"]
-    run_dir = update_run_dir(root, task, run_id)
+    request_id = uuid.uuid4().hex
+    # one directory per request: claim and liveness of an abandoned request never touch a new one
+    run_dir = update_run_dir(root, task, run_id) / request_id[:12]
     run_dir.mkdir(parents=True, exist_ok=True)
     token = _secrets.token_hex(32)
     stage = {"name": "db-update", "outcome": "requested", "requested_at": _utc_now(),
-             "request_id": uuid.uuid4().hex, "timeout_seconds": update_timeout_seconds(db),
+             "request_id": request_id, "timeout_seconds": update_timeout_seconds(db),
              "launch_deadline": (datetime.now(timezone.utc) + timedelta(seconds=UPDATE_LAUNCH_GRACE_SECONDS)).isoformat(),
              "runner_dir": str(run_dir.relative_to(root)).replace("\\", "/"),
              "plan_files": list(plan_files),
@@ -1008,14 +1010,16 @@ def run_update_job(root: Path, task: str, db_id: str, run_id: str, token: str) -
     outcome into its own run. Only the process started by the requesting apply knows the token;
     a call without it is refused before the claim (the claim stays for the real runner)."""
     root = Path(root).resolve()
-    run_dir = update_run_dir(root, task, run_id)
-    if not run_dir.is_dir():
-        print(f"update runner: no request directory for run {run_id}", file=sys.stderr)
-        return 1
     run = _read_run(root, task, db_id, run_id)
     stage = _update_stage(run) if run else None
+    # the token must belong to the LATEST request of the run: a runner of a superseded request
+    # (abandoned before its start) is refused here, before any claim
     if not stage or not token or _sha256_text(token) != stage.get("token_sha256"):
         print("update runner: no valid launch token for this request — refused (internal command)", file=sys.stderr)
+        return 1
+    run_dir = root / stage["runner_dir"]
+    if not run_dir.is_dir():
+        print(f"update runner: no request directory for run {run_id}", file=sys.stderr)
         return 1
     try:
         alive = FileLock(run_dir / "runner.alive", 0).__enter__()  # held until this process ends
@@ -1307,6 +1311,7 @@ def apply_status(root: Path, task: str, db_id: str, db: dict, wait_seconds: int)
               f"{load.get('outcome') if load else 'нет'}; см. журнал и шаги восстановления ===")
         return UNRESOLVED_EXIT
     state, run, stage = wait_update(root, task, db_id, run_id, min(max(wait_seconds, 0), STATUS_WAIT_LIMIT_SECONDS))
+    settle_continued_snapshot(root, task, db_id, str(db.get("configSrc", "")), run_id)
     if run.get("resolution"):
         print(f"=== safe_apply: прогон {run_id} закрыт оператором ({run['resolution'].get('method') or run['resolution'].get('reason')}); "
               f"обновление: {stage.get('outcome')} ===")
@@ -1611,8 +1616,11 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
                          f"{run.get('run_id')} загрузка: {state}"
                          + (" (используйте --confirm-applied или --apply-status)" if state == "succeeded" else ""))
         if "db-update" in stages:
-            return block(f"обновление прогона {run.get('run_id')} уже запрашивалось "
-                         f"({stages['db-update'].get('outcome')}) — второй запуск не выполняется; состояние: --apply-status")
+            state, _r, _s = update_state(root, task, db_id, run.get("run_id"))
+            if state != "not_launched":
+                return block(f"обновление прогона {run.get('run_id')} уже запрашивалось ({stages['db-update'].get('outcome')}, "
+                             f"{state}): исполнитель мог начать UpdateDBCfg — второй запуск не выполняется; "
+                             "состояние: --apply-status")
         keeper = load_keeper_state(root, load)
         if keeper["alive"] or keeper["launchable"]:
             return block("загрузка ещё выполняется или может стартовать под хранителем стадии — дождитесь её "
@@ -1716,16 +1724,23 @@ def _continue_with_update(root, task, db_id, db, journal, run, plan_files, args,
               "повторите --continue-run (обновление ещё не запрашивалось) ===")
         return BUDGET_EXIT
     try:
-        stage, token = request_update(journal, root, task, db, plan_files)
+        with journal_mutex(journal.path):   # the launch fence of any runner takes this mutex too
+            journal.reload()
+            old = _update_stage(journal.run)
+            if old is not None:
+                # an earlier request of this run: only one that provably never started is superseded
+                proof = abandoned_request_proof(root, old)
+                if not proof:
+                    print(f"ERROR continue-run: прежний запрос обновления прогона {journal.run['run_id']} мог запустить "
+                          "UpdateDBCfg — повтор не выполняется; состояние: --apply-status", file=sys.stderr)
+                    return UNRESOLVED_EXIT
+                old.update(outcome="not_started", superseded_at=_utc_now(),
+                           reason=f"superseded by --continue-run: {proof}")
+            stage, token = request_update(journal, root, task, db, plan_files)
     except (OSError, ValueError, KeyError) as exc:
         print(f"ERROR: запрос обновления не записан: {redact(str(exc))}; обновление БД не запускалось", file=sys.stderr)
         return UNRESOLVED_EXIT
     run_id = run["run_id"]
-    # the request is journaled: from here a repeat never re-verifies — the snapshot is settled as
-    # after a successful load
-    snapshot = (run.get("scope") or {}).get("load_snapshot")
-    if snapshot and not str(run.get("load_snapshot_state", "")).startswith("removed"):
-        settle_load_snapshot(journal, root, config_src, root / snapshot, "succeeded", plan_files)
     print(f"=== safe_apply: продолжение прогона {run_id}: UpdateDBCfg передан фоновому исполнителю "
           f"(лимит {stage['timeout_seconds']} с), LoadConfigFromFiles не повторяется ===", flush=True)
     try:
@@ -1737,7 +1752,47 @@ def _continue_with_update(root, task, db_id, db, journal, run, plan_files, args,
         return UNRESOLVED_EXIT
     wait = remaining if remaining is not None else stage_timeout_seconds(db)
     state, run, stage = wait_update(root, task, db_id, run_id, wait)
+    settle_continued_snapshot(root, task, db_id, config_src, run_id)
     return report_update(root, task, db_id, db, state, run, stage)
+
+
+def abandoned_request_proof(root: Path, stage: dict) -> str:
+    """Why this update request can never start the platform any more ('' if it might). Called under
+    the journal mutex, where the runner's launch fence decides: not_started was recorded; or the
+    request is still 'requested', no runner of it is alive, and its launch deadline passed (the
+    fence refuses) or its claim was used by a runner that died before the fence."""
+    outcome = stage.get("outcome")
+    if outcome == "not_started":
+        return f"not_started ({stage.get('reason', '')})"
+    if outcome != "requested" or not stage.get("runner_dir"):
+        return ""
+    run_dir = root / stage["runner_dir"]
+    if _runner_alive(run_dir):
+        return ""
+    if _deadline_passed(stage):
+        return "never started: launch deadline passed, no runner alive"
+    if (run_dir / "runner.claim").exists():
+        return "never started: claimed by a runner that died before the launch fence"
+    return ""
+
+
+def settle_continued_snapshot(root: Path, task: str, db_id: str, config_src: str, run_id: str) -> None:
+    """--continue-run keeps the verified snapshot until the hand-over is durable: the runner passed
+    its launch fence (the update is started or finished), so no repeat can re-verify any more."""
+    with journal_mutex(journal_path(root, task, db_id)):
+        journal = ApplyJournal(root, task, db_id)
+        run = next((r for r in journal.data.get("runs", []) if r.get("run_id") == run_id), None)
+        stage = _update_stage(run) if run else None
+        if not run or not run.get("load_confirmation") or not stage:
+            return
+        if stage.get("outcome") in ("requested", "not_started"):
+            return                      # not handed over yet: a repeat may still need the snapshot
+        snapshot = (run.get("scope") or {}).get("load_snapshot")
+        if not snapshot or str(run.get("load_snapshot_state", "")).startswith("removed"):
+            return
+        journal.run = run
+        settle_load_snapshot(journal, root, config_src, root / snapshot, "succeeded",
+                             stage.get("plan_files") or (run.get("scope") or {}).get("files", []))
 
 
 def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
@@ -2080,8 +2135,9 @@ def _main(held: list) -> int:
             print("ERROR: --run-update-job: неверные task/run", file=sys.stderr)
             return 2
         root = Path(project_root).resolve() if project_root else ROOT
-        run_dir = update_run_dir(root, task, args.run_update_job)
-        if not run_dir.is_dir():
+        latest = _update_stage(_read_run(root, task, db_id, args.run_update_job) or {})
+        run_dir = root / latest["runner_dir"] if latest and latest.get("runner_dir") else None
+        if run_dir is None or not run_dir.is_dir():
             print("ERROR: --run-update-job: нет запроса обновления для этого прогона", file=sys.stderr)
             return 2
         secrets = credential_values(load_db_config(db_id, root) or {})
