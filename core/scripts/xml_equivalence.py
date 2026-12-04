@@ -13,7 +13,8 @@ exactly two differences:
 2. inside the root element, a whitespace-only text run between two pieces of markup may differ
    in its spaces and tabs only — the same number of line feeds — when its parent element has at
    least one child element, no non-whitespace text of its own (no mixed content) and is not in
-   xml:space="preserve" scope.
+   xml:space="preserve" scope (the attribute and its value as decoded by the XML parser,
+   inherited until an element sets "default").
 A UTF-8 BOM is ignored. Everything else must be identical character for character: every tag
 with its attributes, their order, quoting and the namespace declarations it carries (so moving a
 declaration to another element differs), the XML declaration, comments and processing
@@ -23,6 +24,7 @@ Not confirmable -> not equal: a document that is not strict UTF-8 (UTF-16 and ot
 an encoding declaration other than UTF-8), a DOCTYPE or entity declaration, a document that is
 not well-formed, markup the lexer does not recognise.
 """
+import io
 import re
 import xml.etree.ElementTree as ET
 
@@ -34,7 +36,7 @@ _MARKUP = re.compile(
     r"|</?[^\s<>!?/=\"']+(?:[^<>\"']|\"[^\"]*\"|'[^']*')*/?>",   # start / end / empty tag
     re.S)
 _NAME = re.compile(r"</?([^\s<>/=\"']+)")
-_SPACE_ATTR = re.compile(r"\sxml:space\s*=\s*([\"'])(.*?)\1", re.S)
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _ENCODING = re.compile(r"^<\?xml[^>]*?\sencoding\s*=\s*([\"'])(.*?)\1", re.S)
 
 
@@ -56,11 +58,20 @@ def _decode(data: bytes) -> str:
         raise NotConfirmable(f"объявлена кодировка {m.group(2)!r}: эквивалентность не подтверждается")
     if "<!DOCTYPE" in text or "<!ENTITY" in text:
         raise NotConfirmable("DOCTYPE/ENTITY: эквивалентность не подтверждается")
+    return text.replace("\r\n", "\n")
+
+
+def _xml_space(data: bytes) -> list:
+    """The xml:space attribute of every element in document order, as the XML parser decoded it
+    (character and entity references resolved, the attribute itself — not text inside another
+    attribute's value). None when the element does not carry it. Also proves well-formedness
+    (no DTD: entities cannot expand)."""
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
     try:
-        ET.fromstring(data)                         # well-formed (no DTD: entities cannot expand)
+        return [el.attrib.get(XML_SPACE) for _, el in ET.iterparse(io.BytesIO(data), events=("start",))]
     except ET.ParseError as exc:
         raise NotConfirmable(f"XML не разбирается: {exc}") from None
-    return text.replace("\r\n", "\n")
 
 
 def _tokens(text: str) -> list:
@@ -126,6 +137,7 @@ def equivalent(source: bytes, dumped: bytes):
     try:
         stats["crlf"] = abs(source.count(b"\r\n") - dumped.count(b"\r\n"))
         a, b = _decode(source), _decode(dumped)
+        spaces, spaces_b = _xml_space(source), _xml_space(dumped)
         ta, tb = _tokens(a), _tokens(b)
     except NotConfirmable as exc:
         return False, str(exc), stats
@@ -137,16 +149,24 @@ def equivalent(source: bytes, dumped: bytes):
         if ka == "m" and va != vb:
             name = (_NAME.match(va) or _NAME.match(vb))
             return False, f"узел {i} ({name.group(1) if name else va[:20]}): разметка различается", stats
+    if spaces != spaces_b:
+        return False, "xml:space различается", stats
+    elements = sum(1 for kind, v in ta if kind == "m" and _tag_kind(v) in ("start", "empty"))
+    if elements != len(spaces):
+        return False, f"теги ({elements}) не сопоставлены с элементами парсера ({len(spaces)}): " \
+                      "эквивалентность не подтверждается", stats
     info = _elements(ta, tb)
+    element = 0                                      # index into spaces: start/empty tags in order
     stack = []                                       # [(start index, preserve)]
     for i, ((kind, va), (_, vb)) in enumerate(zip(ta, tb)):
         if kind == "m":
             k = _tag_kind(va)
+            if k in ("start", "empty"):
+                value = spaces[element]
+                element += 1
             if k == "start":
                 preserve = stack[-1][1] if stack else False
-                sp = _SPACE_ATTR.search(va)
-                if sp:
-                    preserve = {"preserve": True, "default": False}.get(sp.group(2), preserve)
+                preserve = {"preserve": True, "default": False}.get(value, preserve)   # inherited otherwise
                 stack.append((i, preserve))
             elif k == "end":
                 stack.pop()

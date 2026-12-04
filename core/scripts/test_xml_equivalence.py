@@ -193,6 +193,32 @@ class XmlEquivalence(unittest.TestCase):
         self.assertIn('разметка различается', self.assertDifferent(
             FORM.replace('name="Код" id="7"', 'id="7" name="Код"')))
 
+    # --- xml:space is taken from the parser, not from the tag text ------------------------------
+    @staticmethod
+    def _indent_changed(doc: str) -> bool:
+        changed = doc.replace('\n\t\t<Item', '\n\t\t\t<Item', 1)
+        assert changed != doc
+        return equivalent(doc.encode('utf-8'), changed.encode('utf-8'))
+
+    def test_xml_space_with_a_character_reference_is_preserve(self):
+        doc = ('<?xml version="1.0" encoding="UTF-8"?>\n<Root>\n\t<Block xml:space="pre&#115;erve">\n'
+               '\t\t<Item>1</Item>\n\t\t<Item>2</Item>\n\t</Block>\n</Root>\n')
+        same, reason, _ = self._indent_changed(doc)
+        self.assertFalse(same)
+        self.assertIn('xml:space="preserve"', reason)
+        control = doc.replace(' xml:space="pre&#115;erve"', '')         # without it the indent may differ
+        self.assertTrue(self._indent_changed(control)[0])
+
+    def test_text_of_another_attribute_does_not_reset_preserve(self):
+        doc = ('<?xml version="1.0" encoding="UTF-8"?>\n<Root xml:space="preserve">\n'
+               '\t<Block hint=\'x xml:space="default"\'>\n'
+               '\t\t<Item>1</Item>\n\t\t<Item>2</Item>\n\t</Block>\n</Root>\n')
+        same, reason, _ = self._indent_changed(doc)
+        self.assertFalse(same)
+        self.assertIn('xml:space="preserve"', reason)
+        reset = doc.replace("hint='x xml:space=\"default\"'", 'xml:space="default"')   # the real attribute resets
+        self.assertTrue(self._indent_changed(reset)[0])
+
     def test_whitespace_of_a_leaf_element_is_significant(self):
         src = FORM.replace('<ManualQuery>true</ManualQuery>', '<Hint> </Hint>\n\t\t\t\t<ManualQuery>true</ManualQuery>')
         self.assertIn('лист', self.assertDifferent(src.replace('<Hint> </Hint>', '<Hint>\t</Hint>'), source=src))
