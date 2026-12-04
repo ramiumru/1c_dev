@@ -12,6 +12,7 @@ No real 1C platform is started.
 """
 import io
 import json
+import time
 import os
 import shutil
 import sys
@@ -47,6 +48,10 @@ mode = os.environ.get('FAKE_V8_' + stage.upper(), 'ok')
 if mode == 'hang':
     time.sleep(30)
 time.sleep(float(os.environ.get('FAKE_V8_' + stage.upper() + '_SLEEP', '0')))
+linger = os.environ.get('FAKE_V8_' + stage.upper() + '_LINGER')
+if linger:  # a descendant outlives the platform and keeps the inherited stdout/stderr open
+    import subprocess
+    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(%s)' % float(linger)], start_new_session=True)
 creds = [os.environ.get(n, '') for n in ('DEMO_DB_PASSWORD', 'DEMO_REPO_USER', 'DEMO_REPO_PASSWORD')]
 leak = ['credentials: ' + ' | '.join(creds), 'joined: ' + ''.join(creds), 'argv: ' + ' '.join(args)]
 lines = {'ok': [], 'repo_conn': ['Соединение с хранилищем конфигурации не установлено'],
@@ -81,7 +86,8 @@ def lose_update_runner(seconds=60):
 
     def spawn(root, task, db_id, run_id, token):
         real(root, task, db_id, run_id, token)
-        run_dir = safe_apply.update_run_dir(Path(root), task, run_id)
+        stage = safe_apply._update_stage(safe_apply._read_run(Path(root), task, db_id, run_id))
+        run_dir = Path(root) / stage['runner_dir']     # one directory per request
         end = _time.monotonic() + seconds
         while _time.monotonic() < end:
             marker = run_dir / 'stage.marker'
@@ -207,9 +213,20 @@ class ApplyBatchTests(unittest.TestCase):
         self.assertEqual(len(self.stages()), 1)
         self.assertIn('/DumpResult was not written', output)
 
+    def wait_keeper_done(self, seconds=60):
+        """The kept load of the last run has stopped (its result recorded)."""
+        stage = [st for st in self.journal()['runs'][-1]['stages'] if st['name'] == 'db-load-xml'][-1]
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            state = safe_apply.load_keeper_state(self.root, stage)
+            if state['result'] is not None and not state['alive']:
+                return state['result']
+            time.sleep(0.2)
+        self.fail('the kept load did not stop')
+
     def test_timeout_reports_stage_unknown_and_next_apply_refuses(self):
         with patch.object(safe_apply, 'stage_timeout_seconds', return_value=3):
-            code, output = self.apply(load='hang')
+            code, output = self.apply(load_sleep='6')
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
         self.assertIn("этап 'db-load-xml' запущен, ЗАВЕРШЕНИЕ НЕ ПОДТВЕРЖДЕНО", output)
         self.assertIn('update НЕ запускался', output)
@@ -221,7 +238,13 @@ class ApplyBatchTests(unittest.TestCase):
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
         self.assertIn('завершение не подтверждено', output)
         self.assertEqual(len(self.stages()), 1)
-        # an explicit human resolution is recorded and only then the stages run again
+        # while the kept load still runs the operator cannot close the run (nothing is written)
+        code, output = self.apply(extra=('--resolve-unknown-outcome', 'checked: no 1cv8 process, base state verified'))
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertNotIn('resolution', self.journal()['runs'][0])
+        self.assertEqual(len(self.stages()), 1)
+        self.wait_keeper_done()
+        # after the confirmed stop an explicit human resolution is recorded and only then the stages run again
         code, output = self.apply(extra=('--resolve-unknown-outcome', 'checked: no 1cv8 process, base state verified'))
         self.assertEqual(code, 0, output)
         runs = self.journal()['runs']
@@ -364,6 +387,38 @@ class ApplyBatchTests(unittest.TestCase):
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
         self.assertIn('обновление БД не подтверждено (not_started)', output)
 
+    def test_inherited_output_handles_do_not_lose_a_finished_load(self):
+        """Windows pilot TASK-123125847: the platform finished (/DumpResult 0) but the stage waited for
+        the inherited stdout/stderr of a lingering descendant until its limit -> unknown/124."""
+        started = time.monotonic()
+        with patch.object(safe_apply, 'stage_timeout_seconds', return_value=60):
+            code, output = self.apply(load_linger='90')
+        load = self.journal()['runs'][-1]['stages'][0]
+        self.assertEqual((load['name'], load['outcome'], load['signal']), ('db-load-xml', 'succeeded', 'platform-finished'),
+                         output)
+        self.assertEqual(code, 0, output)
+        self.assertLess(time.monotonic() - started, 55)   # did not wait for the descendant's handles
+
+    def test_keeper_logs_are_masked_before_they_are_written(self):
+        """Credential values in the platform's /Out (printed by the skill), in its stderr and in the
+        PowerShell output never reach stdout.log/stderr.log of the kept load — overlapping values too
+        (the repository password starts with the repository user name)."""
+        self._repo_profile()
+        code, output, _ = self._apply_repo(load='leak', load_linger='60')
+        stage = self.journal()['runs'][-1]['stages'][0]
+        folder = self.root / stage['keeper_dir']
+        out = (folder / 'stdout.log').read_text(encoding='utf-8')
+        err = (folder / 'stderr.log').read_text(encoding='utf-8')
+        self.assertIn('credentials:', out)                    # the platform's /Out reached the log ...
+        self.assertIn('stderr', err)                          # ... and its stderr too
+        for text in (out, err, output):
+            for value in (SECRET, REPO_SECRET, REPO_USER, REPO_SECRET_SUFFIX):
+                self.assertNotIn(value, text)
+        self.assertEqual(stage['outcome'], 'succeeded', output)
+        result = json.loads((folder / 'result.json').read_text(encoding='utf-8'))
+        self.assertEqual((result['exit'], result['signal']), (0, 'platform-finished'))
+        self.assertNotIn(SECRET, (folder / 'result.json').read_text(encoding='utf-8'))
+
     def test_shell_budget_caps_stage_timeout(self):
         seen = []
         real = safe_apply.run_skill
@@ -383,7 +438,7 @@ class ApplyBatchTests(unittest.TestCase):
     def test_unknown_outcome_of_task_a_blocks_task_b_on_same_database(self):
         self._repo_profile()
         with patch.object(safe_apply, 'stage_timeout_seconds', return_value=3):
-            code, output, _ = self._apply_repo(load='hang')           # task A times out and exits
+            code, output, _ = self._apply_repo(load_sleep='5')        # task A times out and exits
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
         calls = len(self.stages())
         import safe_repository, repository_support
@@ -396,7 +451,8 @@ class ApplyBatchTests(unittest.TestCase):
         self.assertEqual(refreshes, [])                                 # no lock-refresh
         self.assertEqual(len(self.stages()), calls)                     # no platform start
         self.assertFalse(self.journal_file('TASK-OTHER').exists())
-        # resolving from task B closes A's run in A's journal, then B proceeds
+        # resolving from task B closes A's run in A's journal (after A's kept load stopped), then B proceeds
+        self.wait_keeper_done()
         with patch.object(safe_repository, 'before_apply', side_effect=lambda *a, **k: refreshes.append(a)), \
              patch.object(repository_support, 'record_apply', return_value=None):
             code, output = self.apply(task='TASK-OTHER', extra=('--resolve-unknown-outcome', 'checked: no 1cv8, configs compared'))

@@ -480,7 +480,7 @@ def file_hashes(root, paths):
 
 
 def record_apply(root, task, db_id, files, config_src, confirmation=None, snapshot=None, review_content_hash='',
-                 run_id=None):
+                 run_id=None, load_confirmation=None):
     """Publication evidence of an applied change. confirmation: how an interrupted run was closed
     (safe_apply --confirm-applied: platform check of the main and database configuration).
     snapshot: {'profile_hash', 'file_hashes'} that passed that check — recorded as is, and refused
@@ -509,6 +509,9 @@ def record_apply(root, task, db_id, files, config_src, confirmation=None, snapsh
         data['recorded_at'] = datetime.now(timezone.utc).isoformat()
     if confirmation:
         data['confirmation'] = confirmation
+    if load_confirmation:
+        # --continue-run: the load of this run was confirmed on the main configuration, the update ran
+        data['load_confirmation'] = load_confirmation
     folder = receipt_root(root, task)
     folder.mkdir(parents=True, exist_ok=True)
     temp = folder / 'apply.json.tmp'
