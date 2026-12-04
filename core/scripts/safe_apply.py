@@ -316,6 +316,8 @@ DEFAULT_UPDATE_TIMEOUT_SECONDS = 14400  # profile: apply_update_timeout_seconds 
 DEFAULT_LOAD_TIMEOUT_SECONDS = 3600     # profile: apply_load_timeout_seconds (60..86400)
 KEEPER_DIR = None                       # set for the load stage: the run's stage directory
 KEEPER_LIMIT = DEFAULT_LOAD_TIMEOUT_SECONDS
+KEEPER_MASK = []                        # credential values the keeper masks (sent only through its stdin)
+KEEPER_LAUNCH_GRACE_SECONDS = 120       # an unclaimed keeper request past this never starts
 UPDATE_LAUNCH_GRACE_SECONDS = 120       # a requested update that no runner claimed by then never starts
 UPDATE_REQUEST_MIN_SECONDS = 15         # shell budget left to request the update and start its runner
 UPDATE_RUNNING_EXIT = 8                 # the update runs on; ask --apply-status
@@ -336,10 +338,11 @@ def load_stage_dir(root: Path, task: str, run_id: str) -> Path:
 
 
 def load_keeper_state(root: Path, stage: dict) -> dict:
-    """What the kept load of a stage left: {"alive": bool, "result": dict|None}. Reads only."""
+    """What the kept load of a stage left. Reads only (probing creates nothing):
+    {"alive", "claimed", "launchable" (request not claimed, deadline not passed), "result"}."""
     rel = (stage or {}).get("keeper_dir")
     if not rel:
-        return {"alive": False, "result": None}
+        return {"alive": False, "claimed": False, "launchable": False, "result": None}
     folder = root / rel
     alive = False
     if (folder / "keeper.alive").exists():
@@ -353,7 +356,51 @@ def load_keeper_state(root: Path, stage: dict) -> dict:
         result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
-    return {"alive": alive, "result": result}
+    claimed = (folder / "keeper.claim").exists()
+    launchable = False
+    if not claimed and result is None and (folder / "keeper.request").exists():
+        try:
+            due = json.loads((folder / "keeper.request").read_text(encoding="utf-8")).get("deadline", "")
+            from datetime import datetime, timezone
+            launchable = bool(due) and datetime.now(timezone.utc) <= datetime.fromisoformat(due)
+        except (OSError, ValueError):
+            launchable = False
+    return {"alive": alive, "claimed": claimed, "launchable": launchable, "result": result}
+
+
+def _load_stage(run: dict):
+    found = [st for st in (run or {}).get("stages", []) if st.get("name") == "db-load-xml"]
+    return found[-1] if found else None
+
+
+def keeper_blocker(root: Path, run: dict, launchable_blocks: bool) -> str:
+    """Read-only (before any attestation): the kept load of this run is alive — or, with
+    launchable_blocks, its request may still start. '' when the load cannot run any more."""
+    state = load_keeper_state(root, _load_stage(run))
+    if state["alive"] or (launchable_blocks and state["launchable"]):
+        return (f"загрузка прогона {run.get('run_id')} ещё выполняется или может стартовать под хранителем стадии "
+                f"— дождитесь её итога: safe_apply.py --task {run.get('task')} --db {run.get('db')} --apply-status")
+    return ""
+
+
+def retire_load_keeper(root: Path, run: dict) -> None:
+    """Called by ApplyJournal.resolve under the journal mutex, AFTER the attestation: poison an
+    unclaimed keeper request (a late keeper refuses) and refuse while a keeper lives."""
+    stage = _load_stage(run)
+    if not stage or not stage.get("keeper_dir"):
+        return  # an older run without a kept load (e.g. 6e9d03e15fca)
+    folder = root / stage["keeper_dir"]
+    if load_keeper_state(root, stage)["alive"]:
+        raise UpdateRunnerBusy(f"прогон {run.get('run_id')}: хранитель загрузки жив")
+    if (folder / "keeper.request").exists():
+        try:
+            fd = os.open(str(folder / "keeper.claim"), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"by": "operator resolution (attested)", "pid": os.getpid(), "at": _utc_now()}))
+        except FileExistsError:
+            pass
+    if load_keeper_state(root, stage)["alive"]:   # took its liveness lock in between: it can no longer claim
+        raise UpdateRunnerBusy(f"прогон {run.get('run_id')}: хранитель загрузки жив")
 
 
 def _spawn_keeper(job: dict, env: dict) -> None:
@@ -380,8 +427,13 @@ def _run_kept(skill_name: str, cmd: list, env: dict) -> int:
     global LAST_STAGE_SIGNAL
     folder = Path(KEEPER_DIR)
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "keeper.request").write_text(_utc_now(), encoding="utf-8")
-    job = {"cmd": cmd, "cwd": SKILL_CWD, "dir": str(folder), "limit": KEEPER_LIMIT, "marker": STAGE_MARKER}
+    from datetime import datetime, timezone, timedelta
+    (folder / "keeper.request").write_text(json.dumps({
+        "requested_at": _utc_now(),
+        "deadline": (datetime.now(timezone.utc) + timedelta(seconds=KEEPER_LAUNCH_GRACE_SECONDS)).isoformat()}),
+        encoding="utf-8")
+    job = {"cmd": cmd, "cwd": SKILL_CWD, "dir": str(folder), "limit": KEEPER_LIMIT, "marker": STAGE_MARKER,
+           "mask": list(KEEPER_MASK)}
     try:
         _spawn_keeper(job, env)
     except OSError as exc:
@@ -588,6 +640,7 @@ class ApplyJournal:
             # update request of these runs (poisoned claim) — refused while a runner lives,
             # then nothing is written
             for run in runs:
+                retire_load_keeper(self.root, run)
                 retire_update_request(self.root, run)
             for run in runs:
                 run["resolution"] = {"at": _utc_now(), "reason": reason, "resolved_from_task": by_task,
@@ -1231,12 +1284,13 @@ def apply_status(root: Path, task: str, db_id: str, db: dict, wait_seconds: int)
     run_id = run["run_id"]
     if not _update_stage(run):
         state, load = run_phase_state(root, db_id, run)
-        keeper = load_keeper_state(root, load) if load else {"alive": False, "result": None}
-        if keeper["alive"] and state != "running":
+        keeper = load_keeper_state(root, load) if load else {"alive": False, "launchable": False, "result": None}
+        if (keeper.get("alive") or keeper.get("launchable")) and state != "running":
             state = "running"                   # the kept load still runs after its shell stopped waiting
         print(json.dumps({"run_id": run_id, "state": state, "phase": "load",
                           "load_outcome": load.get("outcome") if load else None,
-                          "load_keeper": {"alive": keeper["alive"], "result": keeper["result"]}}, ensure_ascii=False))
+                          "load_keeper": {"alive": keeper["alive"], "launchable": keeper.get("launchable"),
+                                          "result": keeper["result"]}}, ensure_ascii=False))
         if state == "unknown" and not keeper["alive"]:
             print("  продолжение без повторной загрузки: safe_apply.py --task "
                   f"{task} --db {db_id} --continue-run (сверка основной конфигурации, затем UpdateDBCfg один раз)")
@@ -1560,8 +1614,9 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
             return block(f"обновление прогона {run.get('run_id')} уже запрашивалось "
                          f"({stages['db-update'].get('outcome')}) — второй запуск не выполняется; состояние: --apply-status")
         keeper = load_keeper_state(root, load)
-        if keeper["alive"]:
-            return block("загрузка ещё выполняется под хранителем стадии — дождитесь её итога (--apply-status)")
+        if keeper["alive"] or keeper["launchable"]:
+            return block("загрузка ещё выполняется или может стартовать под хранителем стадии — дождитесь её "
+                         "итога (--apply-status)")
         scope = run.get("scope") or {}
         if not scope.get("profile_binding") or not scope.get("load_snapshot"):
             return block("прогон записан без привязки профиля или проверенного снимка — продолжение невозможно, "
@@ -1613,7 +1668,7 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
         hold.__exit__(None, None, None)
     if mode != "continue" or code != "continue":
         return code
-    return _continue_with_update(root, task, db_id, db, journal, run, plan_files, args, started)
+    return _continue_with_update(root, task, db_id, db, journal, run, plan_files, args, started, config_src)
 
 
 CONTINUE_METHOD = "main-configuration-verified-after-unknown-load"
@@ -1643,15 +1698,14 @@ def _confirm_load(root, run, journal, attempt, basis, lock_basis, config_src, pl
     run["load_confirmation"] = confirmation
     journal.run = run
     journal._save()
-    snapshot = (run.get("scope") or {}).get("load_snapshot")
-    if snapshot and not str(run.get("load_snapshot_state", "")).startswith("removed"):
-        settle_load_snapshot(journal, root, config_src, root / snapshot, "succeeded", plan_files)
+    # the verified snapshot stays until the update request is journaled: a stop or a missing budget
+    # here leaves everything a repeated --continue-run needs (it re-verifies, same run_id)
     print(f"=== safe_apply: загрузка прогона {run.get('run_id')} подтверждена по основной конфигурации "
           f"({CONTINUE_METHOD}{'; хранитель стадии: exit 0, platform-finished' if proves_end else ''}) ===")
     return "continue"
 
 
-def _continue_with_update(root, task, db_id, db, journal, run, plan_files, args, started) -> int:
+def _continue_with_update(root, task, db_id, db, journal, run, plan_files, args, started, config_src="") -> int:
     """UpdateDBCfg of the SAME run, requested once (the run has no db-update stage), through the
     detached update runner; apply.json only after its confirmed outcome (settle_update)."""
     journal.run = run
@@ -1667,6 +1721,11 @@ def _continue_with_update(root, task, db_id, db, journal, run, plan_files, args,
         print(f"ERROR: запрос обновления не записан: {redact(str(exc))}; обновление БД не запускалось", file=sys.stderr)
         return UNRESOLVED_EXIT
     run_id = run["run_id"]
+    # the request is journaled: from here a repeat never re-verifies — the snapshot is settled as
+    # after a successful load
+    snapshot = (run.get("scope") or {}).get("load_snapshot")
+    if snapshot and not str(run.get("load_snapshot_state", "")).startswith("removed"):
+        settle_load_snapshot(journal, root, config_src, root / snapshot, "succeeded", plan_files)
     print(f"=== safe_apply: продолжение прогона {run_id}: UpdateDBCfg передан фоновому исполнителю "
           f"(лимит {stage['timeout_seconds']} с), LoadConfigFromFiles не повторяется ===", flush=True)
     try:
@@ -2060,7 +2119,7 @@ def _main(held: list) -> int:
         return apply_status(project_root_path, task, db_id, db, args.wait_seconds)
 
     # 1a. Незавершённый apply: проверяется ДО guard и lock-refresh (платформа не запускается)
-    global STAGE_TIMEOUT_SECONDS, SKILL_CWD, STAGE_MARKER, KEEPER_DIR, KEEPER_LIMIT
+    global STAGE_TIMEOUT_SECONDS, SKILL_CWD, STAGE_MARKER, KEEPER_DIR, KEEPER_LIMIT, KEEPER_MASK
     # one apply per database at a time: held until this process exits (kernel lock)
     import hashlib
     lock_path = apply_lock_path(project_root_path, db_id)
@@ -2103,8 +2162,9 @@ def _main(held: list) -> int:
         # unclaimed request happens only inside ApplyJournal.resolve (after the attestation);
         # --confirm-applied never poisons, so it also waits while the request can still start.
         for j, run, _why in pending:
-            busy = update_blocker(project_root_path, task, db_id, run,
-                                  launchable_blocks=bool(args.confirm_applied or args.continue_run)) if j else ""
+            launchable_blocks = bool(args.confirm_applied or args.continue_run)
+            busy = (keeper_blocker(project_root_path, run, launchable_blocks)
+                    or update_blocker(project_root_path, task, db_id, run, launchable_blocks=launchable_blocks)) if j else ""
             if busy:
                 print(f"ERROR: {busy}. Закрытие прогона не записано.", file=sys.stderr)
                 return UPDATE_RUNNING_EXIT
@@ -2289,6 +2349,7 @@ def _main(held: list) -> int:
     # stops waiting (shell budget / stage limit); the platform has its own limit
     stage_dir = load_stage_dir(project_root_path, task, journal.run["run_id"])
     KEEPER_DIR, KEEPER_LIMIT = str(stage_dir), load_timeout_seconds(db)
+    KEEPER_MASK = credential_values(db)
     STAGE_MARKER = str(stage_dir / "stage.marker")
     journal.stage.update(keeper_dir=str(stage_dir.relative_to(project_root_path)).replace("\\", "/"),
                          platform_limit_seconds=KEEPER_LIMIT)

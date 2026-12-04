@@ -142,6 +142,130 @@ class ContinueRunTests(base.ConfirmAppliedTests):
         self.assertEqual(self.apply_json()['run_id'], run_id)
         self.assertEqual(self.journal_run()['load_snapshot_state'], 'removed: load succeeded')
 
+    # --- 2b. the confirmed transition survives a stop and a missing budget ---------------------
+    def assert_continued_once(self, run_id, before):
+        new = self.calls()[before:]
+        self.assertEqual(self.platform(self.calls(), '/LoadConfigFromFiles'), [])
+        self.assertEqual(len(self.platform(new, '/UpdateDBCfg')), 1)
+        data = json.loads(safe_apply.journal_path(self.root, TASK, 'demo-test').read_text(encoding='utf-8'))
+        self.assertEqual([r['run_id'] for r in data['runs']], [run_id])
+        self.assertEqual(len([st for st in data['runs'][0]['stages'] if st['name'] == 'db-update']), 1)
+        self.assertEqual(self.apply_json()['run_id'], run_id)
+        self.assertEqual(self.load_stage()['original_outcome'], 'unknown')
+
+    def test_budget_exhausted_after_confirmation_repeat_updates_once(self):
+        run_id = self.pilot_shaped_run()
+        snapshot = self.root / self.journal_run()['scope']['load_snapshot']
+        before = len(self.calls())
+        with patch.object(safe_apply, 'UPDATE_REQUEST_MIN_SECONDS', 10 ** 6):
+            code, output = self.run_safe_apply(('--continue-run', '--shell-budget-seconds', '600'))
+        self.assertEqual(code, safe_apply.BUDGET_EXIT, output)
+        self.assertEqual(self.load_stage()['outcome'], 'succeeded')          # confirmation recorded
+        self.assertNotIn('db-update', [st['name'] for st in self.journal_run()['stages']])
+        self.assertTrue(snapshot.is_dir())                                  # kept for the repeat
+        self.assertEqual(self.platform(self.calls()[before:], '/UpdateDBCfg'), [])
+        code, output = self.continue_run()
+        self.assertEqual(code, 0, output)
+        self.assert_continued_once(run_id, before)
+        self.assertFalse(snapshot.exists())                                 # settled after the request
+
+    def test_stop_after_confirmation_repeat_updates_once(self):
+        run_id = self.pilot_shaped_run()
+        before = len(self.calls())
+        with patch.object(safe_apply, '_continue_with_update', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):                      # the shell is gone here
+                self.continue_run()
+        self.assertEqual(self.load_stage()['outcome'], 'succeeded')
+        self.assertTrue((self.root / self.journal_run()['scope']['load_snapshot']).is_dir())
+        code, output = self.continue_run()
+        self.assertEqual(code, 0, output)
+        self.assert_continued_once(run_id, before)
+
+    # --- 2c. operator recovery and the load keeper ---------------------------------------------
+    def operator(self):
+        return {'by': 'operator-terminal', 'action': 'x', 'at': 'y', 'os_user': 'z'}
+
+    def resolve(self, side_effect=None):
+        with patch.object(safe_apply.operator_confirm, 'require',
+                          side_effect=side_effect or (lambda *a, **k: self.operator())):
+            return self.run_safe_apply(('--resolve-unknown-outcome', 'checked: owner verified'))
+
+    def launchable_keeper_request(self):
+        """The pilot-shaped run plus a kept load whose keeper has not claimed its request yet."""
+        run_id = self.pilot_shaped_run()
+        folder = safe_apply.load_stage_dir(self.root, TASK, run_id)
+        folder.mkdir(parents=True)
+        from datetime import datetime, timedelta, timezone
+        (folder / 'keeper.request').write_text(json.dumps(
+            {'deadline': (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()}), encoding='utf-8')
+        path = safe_apply.journal_path(self.root, TASK, 'demo-test')
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['runs'][-1]['stages'][0]['keeper_dir'] = str(folder.relative_to(self.root))
+        path.write_text(json.dumps(data), encoding='utf-8')
+        return run_id, folder
+
+    def assertNothingClosed(self, before_calls, snapshot):
+        self.assertNotIn('resolution', self.journal_run())
+        self.assertTrue(snapshot.is_dir())
+        self.assertEqual(self.calls()[before_calls:], [])                   # no new apply started
+        self.assertEqual(len(json.loads(safe_apply.journal_path(self.root, TASK, 'demo-test')
+                                        .read_text(encoding='utf-8'))['runs']), 1)
+
+    def test_resolve_refused_while_the_kept_load_runs_then_allowed_after_its_stop(self):
+        self.apply_until_load_unknown(hang='8')
+        snapshot = self.root / self.journal_run()['scope']['load_snapshot']
+        before = len(self.calls())
+        attested = []
+        code, output = self.resolve(side_effect=lambda *a, **k: attested.append(1) or self.operator())
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertEqual(attested, [])                                      # refused before any attestation
+        self.assertNothingClosed(before, snapshot)
+        self.keeper_result()
+        import safe_repository
+        with patch.object(safe_repository, 'before_apply', return_value=None):
+            code, output = self.resolve()
+        self.assertEqual(code, 0, output)
+        self.assertIn('resolution', json.loads(safe_apply.journal_path(self.root, TASK, 'demo-test')
+                                               .read_text(encoding='utf-8'))['runs'][0])
+
+    def test_keeper_starting_during_attestation_blocks_the_resolution(self):
+        run_id, folder = self.launchable_keeper_request()
+        snapshot = self.root / self.journal_run()['scope']['load_snapshot']
+        before = len(self.calls())
+        holder = []
+
+        def keeper_starts_while_operator_types(*a, **k):
+            holder.append(safe_apply.FileLock(folder / 'keeper.alive', 0).__enter__())
+            return self.operator()
+        try:
+            code, output = self.resolve(side_effect=keeper_starts_while_operator_types)
+        finally:
+            for lock in holder:
+                lock.__exit__(None, None, None)
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertIn('хранитель загрузки жив', output)
+        self.assertNothingClosed(before, snapshot)
+
+    def test_attested_resolution_poisons_an_unclaimed_keeper_request(self):
+        run_id, folder = self.launchable_keeper_request()
+        code, output = self.run_safe_apply(('--confirm-applied',))          # no attestation: waits
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertFalse((folder / 'keeper.claim').exists())
+        import safe_repository
+        with patch.object(safe_repository, 'before_apply', return_value=None):
+            code, output = self.resolve()
+        self.assertEqual(code, 0, output)
+        self.assertIn('operator resolution', (folder / 'keeper.claim').read_text(encoding='utf-8'))
+        before = len(self.calls())
+        skill = self.root / '.kilo/skills/db-load-xml/scripts/db-load-xml.ps1'
+        job = {'cmd': ['pwsh', '-NoProfile', '-File', str(skill)], 'dir': str(folder), 'limit': 60, 'marker': ''}
+        late = subprocess.run([sys.executable, str(Path(safe_apply.__file__).with_name('stage_keeper.py'))],
+                              input=json.dumps(job), capture_output=True, text=True, timeout=60)
+        self.assertEqual(late.returncode, 2)
+        self.assertIn('already claimed', late.stderr)
+        self.assertFalse((folder / 'result.json').exists())
+        self.assertEqual(self.calls()[before:], [])
+
     # --- 3. refusals: nothing is started ----------------------------------------------------
     def assertRefused(self, code, output, text, before):
         self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)
@@ -156,7 +280,9 @@ class ContinueRunTests(base.ConfirmAppliedTests):
         self.apply_until_load_unknown(hang='8')
         before = len(self.calls())
         code, output = self.continue_run()
-        self.assertRefused(code, output, 'загрузка ещё выполняется', before)
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertIn('ещё выполняется или может стартовать под хранителем стадии', output)
+        self.assertEqual(self.load_stage()['outcome'], 'unknown')
         self.assertEqual(self.calls()[before:], [])                     # not even a dump
         self.keeper_result()
 
