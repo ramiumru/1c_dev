@@ -53,6 +53,7 @@ stage = ('load' if '/LoadConfigFromFiles' in args else 'update' if '/UpdateDBCfg
 temp = 'verify-ib' in str(ib)
 mode = os.environ.get('FAKE_V8_' + stage.upper() + ('_TEMP' if temp else ''), 'ok')
 hang = float(os.environ.get('FAKE_V8_HANG_SECONDS', '30'))
+out_text, dump_result, exit_code = '', '0', 0
 if stage == 'load':
     src = pathlib.Path(val('/LoadConfigFromFiles'))
     if mode == 'hang':
@@ -90,6 +91,17 @@ elif stage == 'dump':
     if mode == 'drop':
         for f in out.rglob('*.bsl'):
             f.unlink()
+    if mode == 'repo_conn':      # the dump went on but the repository connection failed
+        out_text = 'Соединение с хранилищем конфигурации не установлено\n'
+    if mode == 'auth_out':       # a line the skill does not classify; exit 0, /DumpResult 0
+        out_text = 'Ошибка аутентификации пользователя хранилища конфигурации\n'
+    if mode == 'auth_repo':      # TASK-123125847 as the installer saw it: exit 0, /DumpResult 0,
+        out_text = ('Authentication error!\n'    # files dumped, ok=false / completed=false
+                    'Соединение с хранилищем конфигурации не установлено\n')
+    if mode == 'auth_en_upper':  # the skill does not classify it: its report says completed=true
+        out_text = 'AUTHENTICATION ERROR!\n'
+    if mode == 'incomplete':     # files were written, the step did not complete
+        dump_result, exit_code = '1', 1
 elif stage == 'dumpdbcfg':
     with zipfile.ZipFile(val('/DumpDBCfg'), 'w') as z:
         for f in (dbcfg.rglob('*') if dbcfg.exists() else []):
@@ -101,10 +113,10 @@ elif stage == 'create':
         z.extractall(main)
     (ib / '1Cv8.1CD').write_bytes(b'fake')
 if val('/Out'):
-    pathlib.Path(val('/Out')).write_text('', encoding='utf-8-sig')
+    pathlib.Path(val('/Out')).write_text(out_text, encoding='utf-8-sig')
 if val('/DumpResult'):
-    pathlib.Path(val('/DumpResult')).write_text('0', encoding='utf-8')
-sys.exit(0)
+    pathlib.Path(val('/DumpResult')).write_text(dump_result, encoding='utf-8')
+sys.exit(exit_code)
 '''
 
 
