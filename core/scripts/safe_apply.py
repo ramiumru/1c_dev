@@ -1311,7 +1311,10 @@ def apply_status(root: Path, task: str, db_id: str, db: dict, wait_seconds: int)
               f"{load.get('outcome') if load else 'нет'}; см. журнал и шаги восстановления ===")
         return UNRESOLVED_EXIT
     state, run, stage = wait_update(root, task, db_id, run_id, min(max(wait_seconds, 0), STATUS_WAIT_LIMIT_SECONDS))
-    settle_continued_snapshot(root, task, db_id, str(db.get("configSrc", "")), run_id)
+    kept = settle_continued_snapshot(root, task, db_id, run_id)
+    if kept:
+        print(f"ERROR: очистка снимка после --continue-run не выполнена: {kept}", file=sys.stderr)
+        return 2
     if run.get("resolution"):
         print(f"=== safe_apply: прогон {run_id} закрыт оператором ({run['resolution'].get('method') or run['resolution'].get('reason')}); "
               f"обновление: {stage.get('outcome')} ===")
@@ -1752,8 +1755,12 @@ def _continue_with_update(root, task, db_id, db, journal, run, plan_files, args,
         return UNRESOLVED_EXIT
     wait = remaining if remaining is not None else stage_timeout_seconds(db)
     state, run, stage = wait_update(root, task, db_id, run_id, wait)
-    settle_continued_snapshot(root, task, db_id, config_src, run_id)
-    return report_update(root, task, db_id, db, state, run, stage)
+    kept = settle_continued_snapshot(root, task, db_id, run_id)
+    code = report_update(root, task, db_id, db, state, run, stage)
+    if kept:
+        print(f"ERROR: очистка снимка после --continue-run не выполнена: {kept}", file=sys.stderr)
+        return code or 2
+    return code
 
 
 def abandoned_request_proof(root: Path, stage: dict) -> str:
@@ -1776,23 +1783,39 @@ def abandoned_request_proof(root: Path, stage: dict) -> str:
     return ""
 
 
-def settle_continued_snapshot(root: Path, task: str, db_id: str, config_src: str, run_id: str) -> None:
+def settle_continued_snapshot(root: Path, task: str, db_id: str, run_id: str) -> str:
     """--continue-run keeps the verified snapshot until the hand-over is durable: the runner passed
-    its launch fence (the update is started or finished), so no repeat can re-verify any more."""
+    its launch fence (the update is started or finished), so no repeat can re-verify any more.
+    Before ConfigDumpInfo.xml is copied back and the snapshot removed, the CURRENT profile is read
+    once and must equal the run's profile_binding; configSrc comes from that same checked read.
+    Returns '' (settled or nothing to do) or the reason the snapshot was kept."""
     with journal_mutex(journal_path(root, task, db_id)):
         journal = ApplyJournal(root, task, db_id)
         run = next((r for r in journal.data.get("runs", []) if r.get("run_id") == run_id), None)
         stage = _update_stage(run) if run else None
         if not run or not run.get("load_confirmation") or not stage:
-            return
+            return ""
         if stage.get("outcome") in ("requested", "not_started"):
-            return                      # not handed over yet: a repeat may still need the snapshot
+            return ""                   # not handed over yet: a repeat may still need the snapshot
         snapshot = (run.get("scope") or {}).get("load_snapshot")
         if not snapshot or str(run.get("load_snapshot_state", "")).startswith("removed"):
-            return
+            return ""
+        binding = (run.get("scope") or {}).get("profile_binding")
+        try:
+            cfg = read_profile_snapshot(root)
+            current = profile_digest(cfg, db_id)
+            config_src = str(snapshot_db(cfg, db_id).get("configSrc") or "").strip()
+        except (OSError, ValueError) as exc:
+            return f"профиль базы не читается ({redact(str(exc))}) — снимок {snapshot} сохранён"
+        if not binding or current != binding:
+            return (f"профиль базы '{db_id}' отличается от профиля, допущенного для прогона {run_id} "
+                    f"(scope.profile_binding) — снимок {snapshot} сохранён, ConfigDumpInfo.xml не копируется")
+        if not config_src:
+            return f"configSrc не задан в проверенном профиле — снимок {snapshot} сохранён"
         journal.run = run
         settle_load_snapshot(journal, root, config_src, root / snapshot, "succeeded",
                              stage.get("plan_files") or (run.get("scope") or {}).get("files", []))
+        return ""
 
 
 def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,

@@ -269,6 +269,60 @@ class ContinueRunTests(base.ConfirmAppliedTests):
         self.assertEqual(self.platform(self.calls()[before:], '/UpdateDBCfg'), [])
         self.assertEqual([st['outcome'] for st in self.update_stages()], ['started'])
 
+    # --- 2e. snapshot cleanup after the hand-over: bound to the run's admitted profile ---------
+    def updated_but_not_settled(self):
+        """--continue-run stopped before its runner; the runner of that request then ran the update
+        (no cleanup happened yet): the snapshot with its ConfigDumpInfo.xml waits for --apply-status."""
+        run_id = self.pilot_shaped_run()
+        snapshot = self.root / self.journal_run()['scope']['load_snapshot']
+        (snapshot / safe_apply.LOAD_SERVICE_FILE).write_text('<dump>A after load</dump>', encoding='utf-8')
+        token = self.stop_before_runner()
+        import io
+        from contextlib import redirect_stderr
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(safe_apply.run_update_job(self.root, TASK, 'demo-test', run_id, token), 0)
+        self.assertEqual(self.update_stages()[-1]['outcome'], 'succeeded')
+        self.assertTrue(snapshot.is_dir())
+        return run_id, snapshot
+
+    def test_status_keeps_the_snapshot_when_the_profile_changed_to_b(self):
+        run_id, snapshot = self.updated_but_not_settled()
+        a_text = (self.root / '.v8-project.json').read_text(encoding='utf-8')
+        b_src = 'projects/other/src'
+        b_dump = self.root / b_src / safe_apply.LOAD_SERVICE_FILE
+        b_dump.parent.mkdir(parents=True)
+        b_dump.write_text('<dump>B</dump>', encoding='utf-8')
+        a_dump = self.root / SRC / safe_apply.LOAD_SERVICE_FILE
+        a_before = a_dump.read_bytes() if a_dump.exists() else None
+        self.db['configSrc'] = b_src                              # profile A -> B
+        self._save_profile()
+        code, output = self.run_safe_apply(('--apply-status',))
+        self.assertEqual(code, 2, output)
+        self.assertIn('отличается от профиля, допущенного для прогона', output)
+        self.assertTrue(snapshot.is_dir())                        # kept
+        self.assertEqual(b_dump.read_text(encoding='utf-8'), '<dump>B</dump>')   # B untouched
+        self.assertEqual(a_dump.read_bytes() if a_dump.exists() else None, a_before)
+        self.assertNotEqual(self.journal_run().get('load_snapshot_state', ''), 'removed: load succeeded')
+        self.assertIsNone(self.apply_json())
+        # profile A again: the regular cleanup and the evidence go through
+        (self.root / '.v8-project.json').write_text(a_text, encoding='utf-8')
+        code, output = self.run_safe_apply(('--apply-status',))
+        self.assertEqual(code, 0, output)
+        self.assertFalse(snapshot.exists())
+        self.assertEqual(a_dump.read_text(encoding='utf-8'), '<dump>A after load</dump>')
+        self.assertEqual(b_dump.read_text(encoding='utf-8'), '<dump>B</dump>')
+        self.assertEqual(self.journal_run()['load_snapshot_state'], 'removed: load succeeded')
+        self.assertEqual(self.apply_json()['run_id'], run_id)
+
+    def test_status_cleans_up_with_an_unchanged_profile(self):
+        run_id, snapshot = self.updated_but_not_settled()
+        code, output = self.run_safe_apply(('--apply-status',))
+        self.assertEqual(code, 0, output)
+        self.assertFalse(snapshot.exists())
+        self.assertEqual((self.root / SRC / safe_apply.LOAD_SERVICE_FILE).read_text(encoding='utf-8'),
+                         '<dump>A after load</dump>')
+        self.assertEqual(self.apply_json()['run_id'], run_id)
+
     # --- 2c. operator recovery and the load keeper ---------------------------------------------
     def operator(self):
         return {'by': 'operator-terminal', 'action': 'x', 'at': 'y', 'os_user': 'z'}
