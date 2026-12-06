@@ -79,7 +79,7 @@ def check_installed_agents(repo, target, tool):
         assert actual == expected, f'{path}: metadata changed (model/permissions/tools included)'
         if name == '1c-developer':
             assert 'status: approved' in actual['description'], f'{path}: gate text lost'
-            assert '// ++ #<TASK-ID>.' in actual['description'], f'{path}: description truncated'
+            assert '// ++ #<номер задачи> / // -- #<номер задачи>' in actual['description'], f'{path}: description truncated'
         lines = text.splitlines(keepends=True)
         close = next(i for i in range(1, len(lines)) if lines[i].strip() == '---')
         body = ''.join(lines[close + 1:]).lstrip('\n')
@@ -93,13 +93,13 @@ def check_installed_agents(repo, target, tool):
 class FrontmatterTests(unittest.TestCase):
     def test_original_colon_space_is_rejected(self):
         # Includes the second original hazard: # starts a comment in plain scalars.
-        bad = '---\ndescription: gate, status: approved, // ++ #<TASK-ID>.\nmode: all\n---\nbody'
+        bad = '---\ndescription: gate, status: approved, // ++ #<номер задачи> / // -- #<номер задачи>.\nmode: all\n---\nbody'
         with self.assertRaises(yaml.YAMLError):
             yaml.safe_load(bad.split('---')[1])
         self.assertEqual(_parse_frontmatter(bad), {})
 
     def test_quoted_description_preserves_colon_and_hash(self):
-        value = 'gate, status: approved, // ++ #<TASK-ID>.'
+        value = 'gate, status: approved, // ++ #<номер задачи> / // -- #<номер задачи>.'
         for newline in ('\n', '\r\n'):
             text = "\ufeff---\ndescription: '" + value + "'\nmode: all\n---\nbody"
             self.assertEqual(_parse_frontmatter(text.replace('\n', newline))['description'], value)
