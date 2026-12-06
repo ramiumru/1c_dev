@@ -13,11 +13,15 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+_PROCESS_STARTED = time.monotonic() if __name__ == "__main__" else None
+
 from repository_support import (READ_OPS, WRITE_OPS, INTENTS, profile, object_names,
                                 comment, redact, fingerprint, receipt_root,
                                 find_lock_receipt, required_objects, read_json, check_publication_evidence, find_diff_receipt,
                                 confirmed_lock_basis, denied_objects)
-from safe_apply import ROOT, find_skills_dir
+from safe_apply import ROOT, find_skills_dir, BUDGET_EXIT, UPDATE_REQUEST_MIN_SECONDS
+from shell_runtime import (DEFAULT_SHELL_SECONDS, EXIT_MARGIN_SECONDS, MIN_STAGE_SECONDS, ShellBudget,
+                           InsufficientShellBudget, child_launch_metadata, run_captured, spawn_detached)
 import operator_confirm
 
 
@@ -132,9 +136,10 @@ class _FileLock:
         return False
 
 
-def _DbMutex(lock_path):
+def _DbMutex(lock_path, budget=None):
     """Short critical sections for ownership transitions (file updates only, never a platform run)."""
-    return _FileLock(Path(lock_path).with_suffix('.mutex'), MUTEX_WAIT_SECONDS,
+    wait = min(MUTEX_WAIT_SECONDS, budget.remaining()) if budget else MUTEX_WAIT_SECONDS
+    return _FileLock(Path(lock_path).with_suffix('.mutex'), wait,
                      'repository: database coordination mutex is busy; retry the command later')
 
 
@@ -254,7 +259,7 @@ def _runner_command(root, db, operation, objects, log, version, timeout, keep_lo
     return args
 
 
-def execute(root, db_id, operation, objects, task, summary='', explicit_comment='', intent='', dry_run=False, existing_change=False, task_ref='', title='', description='', version=None, background=False, refresh_of=None, operator=None, config=None):
+def execute(root, db_id, operation, objects, task, summary='', explicit_comment='', intent='', dry_run=False, existing_change=False, task_ref='', title='', description='', version=None, background=False, refresh_of=None, operator=None, config=None, budget=None):
     """`config`: the parsed profile snapshot a caller already admitted (safe_apply's lock-refresh);
     None reads the live registry (standalone commands, unchanged)."""
     root = Path(root).resolve()
@@ -322,11 +327,17 @@ def execute(root, db_id, operation, objects, task, summary='', explicit_comment=
     receipt_file = log / 'receipt.json'
     lock_path = _db_lock_path(root, db_id)
     _runner_command(root, db, operation, objects, log, version, timeout, keep_locked)  # fail before any state
-    with _DbMutex(lock_path):
+    with _DbMutex(lock_path, budget):
         if lock_kind == 'refresh':
             # an unlock/commit may have finished between the check above and this reservation
             if confirmed_lock_basis(root, task, db, objects) != str(refresh_of):
                 raise ValueError('repository: confirmed prepare changed before the refresh was reserved; apply blocked')
+        if budget:
+            if background:
+                budget.timeout(float('inf'), UPDATE_REQUEST_MIN_SECONDS)
+            else:
+                timeout = int(budget.timeout(timeout + RUNNER_GRACE_SECONDS,
+                                             MIN_STAGE_SECONDS + RUNNER_GRACE_SECONDS)) - RUNNER_GRACE_SECONDS
         token = _acquire_owner(lock_path, db_id, receipt_file, operation, 'background' if background else 'foreground')
         try:
             log.mkdir(parents=True)
@@ -352,17 +363,19 @@ def execute(root, db_id, operation, objects, task, summary='', explicit_comment=
         return _start_background(root, receipt_file)
     args = _runner_command(root, db, operation, objects, log, version, timeout, keep_locked)
     with _runner_liveness(log):
-        if not _launch(lock_path, receipt_file, receipt['request_sha256'], 'started'):
+        launch_options = {'budget': budget} if budget else {}
+        if not _launch(lock_path, receipt_file, receipt['request_sha256'], 'started', **launch_options):
             print('repository: launch refused — the run was reconciled or ownership changed', file=sys.stderr)
             return 1
-        return _run_recorded(root, db, operation, objects, args, log, receipt_file, timeout, lock_path, token)
+        return _run_recorded(root, db, operation, objects, args, log, receipt_file, timeout, lock_path, token,
+                             budget=budget)
 
 
-def _launch(lock_path, receipt_file, expected_digest, pending_state):
+def _launch(lock_path, receipt_file, expected_digest, pending_state, budget=None):
     """Fence: the single point where a platform invocation becomes allowed.
     Under the mutex the receipt is re-read from disk; launch only if this owner still holds the
     lock, the request is unchanged, the run is still pending and its deadline has not passed."""
-    with _DbMutex(lock_path):
+    with _DbMutex(lock_path, budget):
         disk = read_json(receipt_file)
         if disk.get('state') != pending_state:
             return False  # reconciled/cancelled/finished — never revive
@@ -377,7 +390,17 @@ def _launch(lock_path, receipt_file, expected_digest, pending_state):
         if reason:
             _not_started_locked(lock_path, receipt_file, disk, reason)
             return False
+        if budget:
+            try:
+                budget.timeout(float('inf'), MIN_STAGE_SECONDS + RUNNER_GRACE_SECONDS)
+            except InsufficientShellBudget as exc:
+                _not_started_locked(lock_path, receipt_file, disk, str(exc))
+                raise
         disk.update(state='launched', launched_at=_now(), runner_pid=os.getpid())
+        if pending_state == 'running':
+            launch = child_launch_metadata()
+            if launch:
+                disk['background_launch'] = launch
         _write_json(receipt_file, disk)
         return True
 
@@ -411,7 +434,7 @@ def _finalize(lock_path, receipt_file, token, updates, outcome_known):
         return disk.get('state')
 
 
-def _run_recorded(root, db, operation, objects, args, log, receipt_file, timeout, lock_path, token):
+def _run_recorded(root, db, operation, objects, args, log, receipt_file, timeout, lock_path, token, budget=None):
     """Run repo-ops once (launch already fenced) and record the outcome through _finalize.
     The database is released only when repo-ops wrote result.json (the platform process ended)."""
     updates = {'state': 'unverified'}
@@ -419,8 +442,8 @@ def _run_recorded(root, db, operation, objects, args, log, receipt_file, timeout
     code = 1
     try:
         try:
-            run = subprocess.run(args, cwd=root, capture_output=True, text=True, encoding='utf-8', errors='replace',
-                                 timeout=timeout + RUNNER_GRACE_SECONDS)
+            wait = timeout + RUNNER_GRACE_SECONDS
+            run = run_captured(args, cwd=root, timeout=min(wait, budget.remaining()) if budget else wait)
         except subprocess.TimeoutExpired:
             updates['diagnostic'] = (f'runner did not finish in {timeout + RUNNER_GRACE_SECONDS}s; a 1cv8.exe Designer may '
                                      'still run. Database stays locked until --reconcile after checking processes and locks.')
@@ -503,16 +526,8 @@ def _lock_outcome(receipt_file, objects, result):
 def _start_background(root, receipt_file):
     """Detach the recorded run from the agent shell (Kilo kills commands after <=600 s)."""
     cmd = [sys.executable, str(Path(__file__).resolve()), '--project-root', str(root), '--run-job', str(receipt_file.parent)]
-    kwargs = dict(cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     try:
-        if os.name == 'nt':
-            flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-            try:
-                subprocess.Popen(cmd, creationflags=flags | 0x01000000, **kwargs)  # + CREATE_BREAKAWAY_FROM_JOB
-            except OSError:
-                subprocess.Popen(cmd, creationflags=flags, **kwargs)  # job forbids breakaway
-        else:
-            subprocess.Popen(cmd, start_new_session=True, **kwargs)
+        spawn_detached(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as exc:
         _mark_not_started(receipt_file, f'background runner could not be started: {exc}')
         print(f'repository: state=not_started; receipt={receipt_file}', file=sys.stderr)
@@ -618,13 +633,15 @@ def _still_owned(path, entry):
         return None
 
 
-def wait_receipt(root, receipt_path, max_wait=WAIT_LIMIT_SECONDS, poll=5):
+def wait_receipt(root, receipt_path, max_wait=WAIT_LIMIT_SECONDS, poll=5, budget=None):
     root = Path(root).resolve()
     path = Path(receipt_path).resolve()
     if path.name != 'receipt.json' or not any(path.is_relative_to(d.resolve()) for d in _receipt_dirs(root)):
         raise ValueError('repository: --wait accepts only a receipt.json under pilot-control/ or logs/repository-inspect/')
     max_wait = max(0, min(int(max_wait), WAIT_LIMIT_SECONDS))
     end = time.monotonic() + max_wait
+    if budget:
+        end = min(end, budget.work_until)
     unreadable = None
     while True:
         try:
@@ -790,7 +807,7 @@ class database_hold:
         return False
 
 
-def before_apply(root, db_id, task, files, config_src, dry_run, config=None):
+def before_apply(root, db_id, task, files, config_src, dry_run, config=None, budget=None):
     """Lock-refresh before a load. `config`: the profile snapshot safe_apply admitted — the check,
     the refresh basis and the repo-ops arguments all come from it; None reads the live registry."""
     if config is None:
@@ -807,11 +824,12 @@ def before_apply(root, db_id, task, files, config_src, dry_run, config=None):
     prior = confirmed_lock_basis(root, task, db, objects)
     if dry_run:
         print('repository: prepared scope checked; live locks are NOT refreshed in dry-run')
-    elif execute(root, db_id, 'lock', objects, task, intent='prepare', refresh_of=prior, config=config) != 0:
+    elif execute(root, db_id, 'lock', objects, task, intent='prepare', refresh_of=prior, config=config, budget=budget) != 0:
         raise ValueError('repository: lock refresh failed; apply blocked')
 
 
 def main():
+    started = _PROCESS_STARTED if _PROCESS_STARTED is not None else time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--project-root', type=Path, default=ROOT)
     parser.add_argument('--db', default='')
@@ -819,6 +837,8 @@ def main():
     parser.add_argument('--background', action='store_true', help='status/history/diff: detach from the agent shell; poll with --wait')
     parser.add_argument('--wait', default='', help='receipt.json of a background run: wait up to --max-wait s and report state')
     parser.add_argument('--max-wait', type=int, default=WAIT_LIMIT_SECONDS)
+    parser.add_argument('--shell-budget-seconds', type=int, default=DEFAULT_SHELL_SECONDS,
+                        help=f'overall shell limit including preparation (default {DEFAULT_SHELL_SECONDS}s)')
     parser.add_argument('--run-job', default='', help=argparse.SUPPRESS)
     parser.add_argument('--reconcile', default='', help='receipt.json holding the database lock: audited release after the user confirmed no running Designer')
     parser.add_argument('--reason', default='', help='--reconcile: what the user confirmed')
@@ -837,8 +857,11 @@ def main():
     try:
         if args.run_job:
             return run_job(args.project_root, args.run_job)
+        if args.shell_budget_seconds < MIN_STAGE_SECONDS + EXIT_MARGIN_SECONDS:
+            raise ValueError(f'--shell-budget-seconds must be at least {MIN_STAGE_SECONDS + EXIT_MARGIN_SECONDS}')
+        budget = ShellBudget(started, args.shell_budget_seconds)
         if args.wait:
-            return wait_receipt(args.project_root, args.wait, args.max_wait)
+            return wait_receipt(args.project_root, args.wait, args.max_wait, budget=budget)
         if args.reconcile:
             if not args.reason or len(args.reason.strip()) < 10:
                 raise ValueError('repository: --reason must state what the user confirmed (no running 1cv8 Designer / runner)')
@@ -856,7 +879,10 @@ def main():
                 [f'база: {args.db}', f'операция: {args.operation}', f'объекты: {args.objects}'])
         return execute(args.project_root, args.db, args.operation, args.objects, args.task,
                        args.summary, args.comment, args.intent, args.dry_run, args.existing_change, args.task_ref, args.title, args.description, args.version, args.background,
-                       operator=operator)
+                       operator=operator, budget=budget)
+    except InsufficientShellBudget as exc:
+        print(f'ERROR repository: {exc}; operation was not requested', file=sys.stderr)
+        return BUDGET_EXIT
     except operator_confirm.NotConfirmed as exc:
         print(f'ERROR {exc}', file=sys.stderr)
         return 7

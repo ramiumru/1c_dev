@@ -276,6 +276,17 @@ class DetachedUpdateTests(unittest.TestCase):
         self.assertEqual(self.platform_updates(), 1)
         self.assertEqual(sum('/LoadConfigFromFiles' in c for c in self.stages()), loads)
 
+    def test_apply_status_wait_uses_the_remaining_call_budget(self):
+        stage = self._requested_only()
+        run = self.journal()['runs'][-1]
+        expired = safe_apply.ShellBudget(time.monotonic() - 600, 570)
+        with patch.object(safe_apply, 'ShellBudget', return_value=expired), \
+             patch.object(safe_apply, 'wait_update', return_value=('starting', run, stage)) as wait:
+            code, output = self.status(wait=500)
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertEqual(wait.call_args.args[-1], 0)
+        self.assertEqual(self.platform_updates(), 0)
+
     def test_runner_with_the_token_still_launches_only_once(self):
         stage = self._requested_only()
         run_id, token = self.journal()['runs'][-1]['run_id'], self.tokens[-1]

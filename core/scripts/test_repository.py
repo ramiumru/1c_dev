@@ -210,7 +210,7 @@ class RepositoryTests(unittest.TestCase):
     def test_invalid_structured_comment_stops_before_platform(self):
         db, _ = self.structured_policy()
         self.db['repository'] = db['repository']; self.save()
-        with patch('safe_repository.subprocess.run') as run:
+        with patch.object(runner, 'run_captured') as run:
             with self.assertRaises(ValueError):
                 runner.execute(self.root, 'test', 'commit', self.objects, self.task, intent='publish',
                                task_ref='42', title='XX', description='Explain why')
@@ -230,7 +230,7 @@ class RepositoryTests(unittest.TestCase):
         with self.assertRaises(ValueError): support.comment(self.root, db, self.task, 'текст', self.objects, 'wrong')
 
     def test_intent_and_dry_run_do_not_launch_platform(self):
-        with patch.object(runner.subprocess, 'run') as process:
+        with patch.object(runner, 'run_captured') as process:
             with self.assertRaises(ValueError): runner.execute(self.root, 'test', 'lock', self.objects, self.task)
             self.assertEqual(runner.execute(self.root, 'test', 'lock', self.objects, self.task, intent='prepare', dry_run=True), 0)
             process.assert_not_called()
@@ -272,7 +272,7 @@ class RepositoryTests(unittest.TestCase):
             log = Path(args[args.index('-LogDirectory') + 1])
             (log / 'result.json').write_text(json.dumps({'platform_started': True, 'effective_exit': 0, 'locked': self.objects}))
             return subprocess.CompletedProcess(args, 0, 'fixture-secret', '')
-        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner.subprocess, 'run', side_effect=fake):
+        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner, 'run_captured', side_effect=fake):
             self.assertEqual(runner.execute(self.root, 'test', 'lock', self.objects, self.task, intent='prepare'), 0)
         log = next(support.receipt_root(self.root, self.task).glob('*/runner.log'))
         self.assertNotIn('fixture-secret', log.read_text())
@@ -284,7 +284,7 @@ class RepositoryTests(unittest.TestCase):
             log = Path(args[args.index('-LogDirectory') + 1])
             (log / 'result.json').write_text(json.dumps({'platform_started': True, 'effective_exit': 0}))
             return subprocess.CompletedProcess(args, 0, '', '')
-        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner.subprocess, 'run', side_effect=fake):
+        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner, 'run_captured', side_effect=fake):
             self.assertEqual(runner.execute(self.root, 'test', 'status', [], ''), 0)
         result = support.read_json(next((self.root / 'logs/repository-inspect').glob('*/receipt.json')))
         self.assertIn('unverified', result['binding_evidence'])
@@ -309,7 +309,7 @@ class RepositoryTests(unittest.TestCase):
             log = Path(args[args.index('-LogDirectory') + 1])
             (log / 'result.json').write_text(json.dumps({'platform_started': True, 'effective_exit': 0}))
             return subprocess.CompletedProcess(args, 0, '', '')
-        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner.subprocess, 'run', side_effect=fake):
+        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner, 'run_captured', side_effect=fake):
             self.assertEqual(runner.execute(self.root, 'test', 'diff', self.objects, self.task, version=42), 0)
         args = seen['args']
         self.assertEqual(args[args.index('-Version') + 1], '42')
@@ -319,7 +319,7 @@ class RepositoryTests(unittest.TestCase):
     def test_runner_timeout_is_unverified_not_started(self):
         def fake(args, **kwargs):
             raise subprocess.TimeoutExpired(args, kwargs.get('timeout'))
-        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner.subprocess, 'run', side_effect=fake):
+        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner, 'run_captured', side_effect=fake):
             self.assertEqual(runner.execute(self.root, 'test', 'diff', self.objects, self.task, version=3), 1)
         receipt = support.read_json(next(support.receipt_root(self.root, self.task).glob('*/receipt.json')))
         self.assertEqual(receipt['state'], 'unverified')
@@ -354,7 +354,7 @@ class RepositoryTests(unittest.TestCase):
 
     def _run_job(self, log, calls):
         with patch.object(runner.shutil, 'which', return_value='pwsh'), \
-             patch.object(runner.subprocess, 'run', side_effect=self._platform(log, calls)):
+             patch.object(runner, 'run_captured', side_effect=self._platform(log, calls)):
             return runner.run_job(self.root, log)
 
     def test_background_start_records_request_and_holds_database(self):
@@ -447,7 +447,7 @@ class RepositoryTests(unittest.TestCase):
                 outcomes.append('refused')
         with patch.object(runner.os, 'open', side_effect=gated_open), \
              patch.object(runner.shutil, 'which', return_value='pwsh'), \
-             patch.object(runner.subprocess, 'run', side_effect=self._platform(log, calls)):
+             patch.object(runner, 'run_captured', side_effect=self._platform(log, calls)):
             threads = [threading.Thread(target=worker) for _ in range(2)]
             [t.start() for t in threads]; [t.join(10) for t in threads]
         self.assertEqual(len(calls), 1)
@@ -503,11 +503,20 @@ class RepositoryTests(unittest.TestCase):
     def test_foreground_unknown_outcome_keeps_database_locked(self):
         def fake(args, **kwargs):
             raise subprocess.TimeoutExpired(args, kwargs.get('timeout'))
-        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner.subprocess, 'run', side_effect=fake):
+        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner, 'run_captured', side_effect=fake):
             self.assertEqual(runner.execute(self.root, 'test', 'diff', self.objects, self.task, version=3), 1)
         self.assertIsNotNone(runner.db_lock_holder(self.root, 'test'))
         with self.assertRaises(ValueError):
             runner.execute(self.root, 'test', 'status', '', '', dry_run=True)
+
+    def test_exhausted_shell_budget_does_not_request_background_status(self):
+        budget = runner.ShellBudget(time.monotonic() - 600, 570)
+        with patch.object(runner, '_start_background') as launch, \
+             self.assertRaises(runner.InsufficientShellBudget):
+            runner.execute(self.root, 'test', 'status', [], '', background=True, budget=budget)
+        launch.assert_not_called()
+        self.assertIsNone(runner.db_lock_holder(self.root, 'test'))
+        self.assertFalse(list((self.root / 'logs' / 'repository-inspect').glob('*/receipt.json')))
 
     def test_wait_budget_holds_on_persistent_corrupt_receipt(self):
         # review P2: malformed JSON must not extend the wait beyond its budget
@@ -642,7 +651,7 @@ class RepositoryTests(unittest.TestCase):
         # foreground timeout: outcome unknown, runner finished -> lock kept, reconcile allowed
         def fake(args, **kwargs):
             raise subprocess.TimeoutExpired(args, kwargs.get('timeout'))
-        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner.subprocess, 'run', side_effect=fake):
+        with patch.object(runner.shutil, 'which', return_value='pwsh'), patch.object(runner, 'run_captured', side_effect=fake):
             self.assertEqual(runner.execute(self.root, 'test', 'diff', self.objects, self.task, version=3), 1)
         receipt = next(support.receipt_root(self.root, self.task).glob('*/receipt.json'))
         self.assertIsNotNone(runner.db_lock_holder(self.root, 'test'))
@@ -783,7 +792,7 @@ class RepositoryTests(unittest.TestCase):
         platform = []
         with patch.object(runner, 'confirmed_lock_basis', side_effect=racing), \
              patch.object(runner.shutil, 'which', return_value='pwsh'), \
-             patch.object(runner.subprocess, 'run', side_effect=lambda a, **k: platform.append(a)):
+             patch.object(runner, 'run_captured', side_effect=lambda a, **k: platform.append(a)):
             with self.assertRaises(ValueError):
                 runner.execute(self.root, 'test', 'lock', self.objects, self.task, intent='prepare', refresh_of=origin)
         self.assertEqual(len(calls), 2)          # second check happened under the mutex

@@ -169,6 +169,43 @@ class ContinueRunTests(base.ConfirmAppliedTests):
         self.assert_continued_once(run_id, before)
         self.assertFalse(snapshot.exists())                                 # settled after the request
 
+    def test_verification_and_update_wait_share_the_default_shell_deadline(self):
+        import os
+        run_id = self.pilot_shaped_run()
+        new_budget = safe_apply.ShellBudget
+        run_skill = safe_apply.run_skill
+        budgets = []
+
+        def remember_budget(started, seconds):
+            budget = new_budget(started, seconds)
+            budgets.append(budget)
+            return budget
+
+        def verify_with_elapsed_time(name, args, directory):
+            code = run_skill(name, args, directory)
+            if name == safe_apply.VERIFY_SKILL:
+                # Simulate the verification using up all but two seconds of the shared deadline.
+                budgets[0].work_until = time.monotonic() + 2
+            return code
+
+        with patch.object(safe_apply, 'ShellBudget', side_effect=remember_budget), \
+             patch.object(safe_apply, 'run_skill', side_effect=verify_with_elapsed_time), \
+             patch.object(safe_apply, 'UPDATE_REQUEST_MIN_SECONDS', 1), \
+             patch.dict(os.environ, {'FAKE_V8_UPDATE': 'hang_applied', 'FAKE_V8_HANG_SECONDS': '6'}):
+            code, output = self.continue_run()
+        self.assertLess(time.monotonic(), budgets[0].work_until + 2)
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertIn('--apply-status', output)
+        self.assertFalse((self.root / 'pilot-control' / TASK / 'repository' / 'apply.json').exists())
+        code, output = self.run_safe_apply(('--apply-status', '--wait-seconds', '30', '--shell-budget-seconds', '120'))
+        self.assertEqual(code, 0, output)
+        run = self.journal_run()
+        self.assertEqual(run['run_id'], run_id)
+        update = next(stage for stage in run['stages'] if stage['name'] == 'db-update')
+        self.assertEqual((update['outcome'], update['signal']), ('succeeded', 'platform-finished'))
+        self.assertEqual(update['background_launch']['method'], 'posix_session')
+        self.assertEqual(len(self.platform(self.calls(), '/UpdateDBCfg')), 1)
+
     def test_stop_after_confirmation_repeat_updates_once(self):
         run_id = self.pilot_shaped_run()
         before = len(self.calls())

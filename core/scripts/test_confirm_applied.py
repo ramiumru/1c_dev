@@ -895,6 +895,23 @@ function Get-CimInstance {
         self.assertIsNone(safe_repository.db_lock_holder(self.root, 'demo-test'))
         self.assertEqual(json.loads(record.read_text(encoding='utf-8'))['state'], 'reconciled')
 
+    def test_long_point_dump_stops_at_the_shared_shell_deadline(self):
+        self._infobase_state()
+        self._interrupted_run()
+        budget_type = safe_apply.ShellBudget
+        started = time.monotonic()
+
+        def short_budget(call_started, _seconds):
+            return budget_type(call_started, safe_apply.EXIT_MARGIN_SECONDS + 5)
+
+        with patch.object(safe_apply, 'ShellBudget', side_effect=short_budget), \
+             patch.object(safe_apply, 'MIN_STAGE_SECONDS', 1):
+            code, output = self.confirm(dump='hang', hang_seconds='12')
+        self.assertLess(time.monotonic() - started, 8)
+        self.assertBlocked(code, output, '--reconcile')
+        self.assertIn('--apply-status', output)
+        self.assertEqual(self.journal_run()['verifications'][-1]['state'], 'unknown')
+
     def test_point_dump_timeout_keeps_the_database_held_until_reconcile(self):
         import safe_repository
         self._infobase_state()

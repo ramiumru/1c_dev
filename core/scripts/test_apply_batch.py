@@ -116,6 +116,69 @@ def _skill_source(name):
     return path
 
 
+class BackgroundLaunchTests(unittest.TestCase):
+    def test_posix_keeps_a_new_session_with_the_relay_flag_set(self):
+        import shell_runtime as runtime
+        with patch.object(runtime.os, 'name', 'posix'), patch.object(runtime.subprocess, 'Popen') as popen:
+            _process, info = runtime.spawn_detached(['runner'], env={runtime.RELAY_ENV: '1'})
+        self.assertEqual(info, {'method': 'posix_session', 'fallback': False})
+        self.assertTrue(popen.call_args.kwargs['start_new_session'])
+        self.assertEqual(popen.call_args.args[0], ['runner'])
+
+    def test_windows_fallback_warns_and_records_the_flags(self):
+        import shell_runtime as runtime
+        error = OSError('fixture: breakaway refused')
+        with patch.object(runtime.os, 'name', 'nt'), \
+             patch.object(runtime.subprocess, 'Popen', side_effect=[error, object()]) as popen, \
+             redirect_stderr(io.StringIO()) as warning:
+            _process, info = runtime.spawn_detached(['runner'], env={})
+        self.assertEqual(info, {'method': 'direct', 'creation_flags': runtime.DETACHED_FLAGS,
+                                'breakaway_flag_accepted': False, 'fallback': True})
+        self.assertIn('starting without breakaway', warning.getvalue())
+        self.assertEqual([call.kwargs['creationflags'] for call in popen.call_args_list],
+                         [runtime.DETACHED_FLAGS | runtime.BREAKAWAY_FLAG, runtime.DETACHED_FLAGS])
+        self.assertEqual(json.loads(popen.call_args.kwargs['env'][runtime.LAUNCH_ENV]), info)
+
+    @unittest.skipUnless(os.name == 'nt', 'uses real Windows pipe and process semantics')
+    def test_windows_timeout_does_not_wait_for_an_inherited_output_handle(self):
+        import subprocess
+        import shell_runtime as runtime
+        program = (
+            'import subprocess, sys, time; '
+            'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"]); '
+            'print("fixture started", flush=True); time.sleep(12)'
+        )
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired) as exc:
+            runtime.run_captured([sys.executable, '-c', program], timeout=2)
+        self.assertIn('fixture started', exc.exception.stdout)
+        self.assertLess(time.monotonic() - started, 7)
+
+    @unittest.skipUnless(os.name == 'nt', 'uses the real Windows process launcher')
+    def test_windows_relay_forwards_the_pipe_and_exits(self):
+        import subprocess
+        import shell_runtime as runtime
+        with tempfile.TemporaryDirectory() as td:
+            result = Path(td) / 'marker.txt'
+            program = ('import pathlib, sys; '
+                       'pathlib.Path(sys.argv[1]).write_text(sys.stdin.read(), encoding="utf-8")')
+            command = [sys.executable, '-c', program, str(result)]
+            relay, info = runtime.spawn_detached(command, env=dict(os.environ, **{runtime.RELAY_ENV: '1'}),
+                                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                                  stderr=subprocess.DEVNULL)
+            with relay.stdin:
+                relay.stdin.write(b'fixture keeper payload')
+            self.assertEqual(info['method'], 'relay')
+            self.assertEqual(relay.wait(timeout=10), 0)
+            end = time.monotonic() + 10
+            while not result.is_file() and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertTrue(result.is_file())
+            while not result.read_text(encoding='utf-8') and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertEqual(result.read_text(encoding='utf-8'), 'fixture keeper payload')
+
+
 @unittest.skipIf(os.name == 'nt', 'fake 1cv8 is a POSIX script; Windows coverage via test_mock_apply')
 @unittest.skipUnless(shutil.which('pwsh'), 'PowerShell 7 required')
 class ApplyBatchTests(unittest.TestCase):
@@ -377,9 +440,19 @@ class ApplyBatchTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
 
     def test_shell_budget_exhausted_after_load_blocks_until_resolved(self):
-        # readings: call start, apply lock, load budget, update request (no room even to request it)
-        with patch.object(safe_apply.time, 'monotonic', side_effect=_clock(0.0, 0.0, 10.0, 545.0)):
-            code, output = self.apply(extra=('--shell-budget-seconds', '570'))
+        budget_type = safe_apply.ShellBudget
+        real_run_skill = safe_apply.run_skill
+        budget = budget_type(time.monotonic(), 570)
+
+        def load_then_advance_clock(name, args, directory):
+            code = real_run_skill(name, args, directory)
+            if name == 'db-load-xml':
+                budget.work_until = time.monotonic()
+            return code
+
+        with patch.object(safe_apply, 'ShellBudget', return_value=budget), \
+             patch.object(safe_apply, 'run_skill', side_effect=load_then_advance_clock):
+            code, output = self.apply()
         self.assertEqual(code, safe_apply.BUDGET_EXIT, output)
         self.assertIn("обновление БД НЕ запускалось", output)
         self.assertEqual(len(self.stages()), 1)
@@ -418,6 +491,30 @@ class ApplyBatchTests(unittest.TestCase):
         result = json.loads((folder / 'result.json').read_text(encoding='utf-8'))
         self.assertEqual((result['exit'], result['signal']), (0, 'platform-finished'))
         self.assertNotIn(SECRET, (folder / 'result.json').read_text(encoding='utf-8'))
+
+    def test_budget_expiry_leaves_the_kept_load_running(self):
+        budget_type = safe_apply.ShellBudget
+
+        def short_budget(started, _seconds):
+            return budget_type(started, safe_apply.EXIT_MARGIN_SECONDS + 3)
+
+        with patch.object(safe_apply, 'ShellBudget', side_effect=short_budget), \
+             patch.object(safe_apply, 'MIN_STAGE_SECONDS', 1):
+            code, output = self.apply(load_sleep='5')
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        self.assertIn('--apply-status', output)
+        load = self.journal()['runs'][-1]['stages'][0]
+        self.assertEqual(load['background_launch']['method'], 'posix_session')
+        result_file = self.root / load['keeper_dir'] / 'result.json'
+        self.assertFalse(result_file.exists())
+        code, output = self.apply(extra=('--apply-status',))
+        self.assertEqual(code, safe_apply.UPDATE_RUNNING_EXIT, output)
+        end = time.monotonic() + 15
+        while not result_file.exists() and time.monotonic() < end:
+            time.sleep(0.1)
+        code, output = self.apply(extra=('--apply-status',))
+        self.assertEqual(code, safe_apply.UNRESOLVED_EXIT, output)  # load finished, update was not requested
+        self.assertIn('"signal": "platform-finished"', output)
 
     def test_shell_budget_caps_stage_timeout(self):
         seen = []

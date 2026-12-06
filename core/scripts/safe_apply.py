@@ -36,6 +36,8 @@ import sys
 import time
 from pathlib import Path
 
+_PROCESS_STARTED = time.monotonic() if __name__ == "__main__" else None
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from _root import find_root as _find_root_shared
@@ -43,6 +45,8 @@ except ImportError:
     _find_root_shared = None
 from platform_path import resolve_v8path
 from os_lock import FileLock, Busy
+from shell_runtime import (DEFAULT_SHELL_SECONDS, EXIT_MARGIN_SECONDS, MIN_STAGE_SECONDS, ShellBudget,
+                           InsufficientShellBudget, child_launch_metadata, run_captured, spawn_detached)
 import operator_confirm
 try:
     from plan_parser import parse_plan_from_file, normalize_files_for_powershell
@@ -246,7 +250,8 @@ def repository_load_args(repo: dict) -> list[str]:
 
 
 def run_guard(task: str, db: str, config_src: str, files_rel: list[str], project_root: str,
-              baseline: str = "unknown", op: str = "load-xml", config_path: Path = None) -> int:
+              baseline: str = "unknown", op: str = "load-xml", config_path: Path = None,
+              budget: ShellBudget = None) -> int:
     """Запустить applier_guard.py для load-xml Partial."""
     guard = ROOT / "scripts" / "applier_guard.py"
     if not guard.exists():
@@ -267,7 +272,10 @@ def run_guard(task: str, db: str, config_src: str, files_rel: list[str], project
         cmd += ["--project-root", project_root]
     print("=== safe_apply: preflight guard ===")
     print(f"  cmd: {redact(' '.join(cmd))}")
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        r = run_captured(cmd, timeout=budget.timeout(float("inf")) if budget else None)
+    except subprocess.TimeoutExpired:
+        raise InsufficientShellBudget("guard did not finish within the shell budget") from None
     if r.stdout:
         print(r.stdout, end="")
     if r.stderr:
@@ -303,8 +311,6 @@ INCOMPATIBLE_EXIT = 6
 UNRESOLVED_EXIT = 3
 OPERATOR_EXIT = 7  # a step that needs the operator's own terminal was requested by an agent
 BUDGET_EXIT = 4
-MIN_STAGE_SECONDS = 60
-BUDGET_MARGIN_SECONDS = 20  # journal writes, output and process exit after the last stage
 # --- Detached UpdateDBCfg (pilot 123125840: UpdateDBCfg ran ~95 min, the agent shell ended long
 # before, the journal kept "started"). The update runs in a runner detached from the agent shell;
 # the shell budget bounds only how long one call WAITS, the update has its own limit.
@@ -316,6 +322,8 @@ DEFAULT_UPDATE_TIMEOUT_SECONDS = 14400  # profile: apply_update_timeout_seconds 
 DEFAULT_LOAD_TIMEOUT_SECONDS = 3600     # profile: apply_load_timeout_seconds (60..86400)
 KEEPER_DIR = None                       # set for the load stage: the run's stage directory
 KEEPER_LIMIT = DEFAULT_LOAD_TIMEOUT_SECONDS
+KEEPER_JOURNAL = None                   # apply journal for the foreground keeper handoff
+KEEPER_SHELL_END = None                 # absolute foreground deadline, not sent to the keeper
 KEEPER_MASK = []                        # credential values the keeper masks (sent only through its stdin)
 KEEPER_LAUNCH_GRACE_SECONDS = 120       # an unclaimed keeper request past this never starts
 UPDATE_LAUNCH_GRACE_SECONDS = 120       # a requested update that no runner claimed by then never starts
@@ -403,23 +411,16 @@ def retire_load_keeper(root: Path, run: dict) -> None:
         raise UpdateRunnerBusy(f"прогон {run.get('run_id')}: хранитель загрузки жив")
 
 
-def _spawn_keeper(job: dict, env: dict) -> None:
-    """Start stage_keeper.py detached from the shell (as the update runner); the job goes on stdin,
-    never on a command line or into a file (the arguments carry the user name)."""
+def _spawn_keeper(job: dict, env: dict) -> dict:
+    """Keep the job on stdin: the arguments carry the user name."""
     cmd = [sys.executable, str(Path(__file__).resolve().parent / "stage_keeper.py")]
-    kwargs = dict(cwd=job.get("cwd") or None, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL, close_fds=True, env=env)
-    if os.name == "nt":
-        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        try:
-            proc = subprocess.Popen(cmd, creationflags=flags | 0x01000000, **kwargs)  # + CREATE_BREAKAWAY_FROM_JOB
-        except OSError:
-            proc = subprocess.Popen(cmd, creationflags=flags, **kwargs)
-    else:
-        proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
-    proc.stdin.write(json.dumps(job).encode("utf-8"))
-    proc.stdin.close()
+    proc, launch = spawn_detached(cmd, cwd=job.get("cwd") or None, stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+                                 windows_relay_default=True)
+    with proc.stdin:
+        proc.stdin.write(json.dumps(job).encode("utf-8"))
     _DETACHED.append(proc)
+    return launch
 
 
 def _run_kept(skill_name: str, cmd: list, env: dict) -> int:
@@ -435,19 +436,30 @@ def _run_kept(skill_name: str, cmd: list, env: dict) -> int:
     job = {"cmd": cmd, "cwd": SKILL_CWD, "dir": str(folder), "limit": KEEPER_LIMIT, "marker": STAGE_MARKER,
            "mask": list(KEEPER_MASK)}
     try:
-        _spawn_keeper(job, env)
+        launch = _spawn_keeper(job, env)
     except OSError as exc:
         print(f"ERROR: хранитель стадии не запущен: {redact(str(exc))} — платформа не запускалась", file=sys.stderr)
         LAST_STAGE_SIGNAL = "incompatible"
         return 2
+    if launch and KEEPER_JOURNAL:
+        KEEPER_JOURNAL.stage["background_launch"] = launch
+        try:
+            KEEPER_JOURNAL._save()
+        except OSError as exc:
+            print(f"WARN: диагностика запуска хранителя не записана: {redact(str(exc))}", file=sys.stderr)
     end = time.monotonic() + STAGE_TIMEOUT_SECONDS
+    if KEEPER_SHELL_END is not None:
+        end = min(end, KEEPER_SHELL_END)
     result = None
-    while time.monotonic() < end:
+    while True:
         try:
             result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
             break
         except (OSError, ValueError):
-            time.sleep(0.2)
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(0.2, left))
     for name, stream in (("stdout.log", sys.stdout), ("stderr.log", sys.stderr)):
         try:
             text = (folder / name).read_text(encoding="utf-8", errors="replace")
@@ -703,11 +715,11 @@ def stage_outcome(code: int, signal, require_finish: bool = False) -> str:
     return "failed_after_launch"            # 1cv8 ran (or may have run): result not confirmed
 
 
-def journal_mutex(path: Path):
+def journal_mutex(path: Path, wait: float = JOURNAL_MUTEX_WAIT_SECONDS):
     """Short critical sections on one journal file: the detached update runner and the operator's
     resolution re-read the file under it before they write (file updates only, never a platform run)."""
     path = Path(path)
-    return FileLock(path.with_name(path.name + ".mutex"), JOURNAL_MUTEX_WAIT_SECONDS)
+    return FileLock(path.with_name(path.name + ".mutex"), wait)
 
 
 # --- Detached UpdateDBCfg: request -> runner -> recorded outcome -> evidence -------------------
@@ -887,7 +899,7 @@ def _deadline_passed(stage: dict) -> bool:
     return bool(due) and datetime.now(timezone.utc) > datetime.fromisoformat(due)
 
 
-def update_state(root: Path, task: str, db_id: str, run_id: str):
+def update_state(root: Path, task: str, db_id: str, run_id: str, fence_wait=JOURNAL_MUTEX_WAIT_SECONDS):
     """(state, run, stage). state: succeeded | failed | unknown | not_launched | running | starting
     | absent. Reads only: never starts, claims or poisons anything. A request past its launch
     deadline (read under the journal mutex, where the launch fence decides) can never start."""
@@ -911,12 +923,15 @@ def update_state(root: Path, task: str, db_id: str, run_id: str):
             return ("starting" if outcome == "requested" else "running"), run, stage
         if outcome == "requested":
             claimed = (run_dir / "runner.claim").exists()
-            with journal_mutex(path):   # the fence decides under this mutex: same view
-                again = _update_stage(_read_run(root, task, db_id, run_id) or {})
-                if again and again.get("outcome") != outcome:
-                    continue
-                if claimed or _deadline_passed(again or stage):
-                    return "not_launched", run, stage  # claim used by a dead runner, or too late to pass the fence
+            try:
+                with journal_mutex(path, fence_wait):  # inspect the launch fence under the same mutex
+                    again = _update_stage(_read_run(root, task, db_id, run_id) or {})
+                    if again and again.get("outcome") != outcome:
+                        continue
+                    if claimed or _deadline_passed(again or stage):
+                        return "not_launched", run, stage
+            except Busy:
+                pass  # the request may still start; try again on the next poll
             return "starting", run, stage
         # started, runner gone: re-read once — it may have recorded its result just before exiting
         again = _update_stage(_read_run(root, task, db_id, run_id) or {})
@@ -985,21 +1000,13 @@ def request_update(journal, root: Path, task: str, db: dict, plan_files: list):
 
 
 def _spawn_update_runner(root: Path, task: str, db_id: str, run_id: str, token: str) -> None:
-    """Detach the update runner from the agent shell (as safe_repository._start_background).
-    The launch token travels in the child's environment, never in its command line."""
+    """Detach the update runner. The launch token travels only in the child's environment."""
     cmd = [sys.executable, str(Path(__file__).resolve()), "--task", task, "--db", db_id,
            "--project-root", str(root), "--run-update-job", run_id]
-    kwargs = dict(cwd=str(root), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL, close_fds=True, env=dict(os.environ, **{RUNNER_TOKEN_ENV: token}))
-    if os.name == "nt":
-        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        try:
-            proc = subprocess.Popen(cmd, creationflags=flags | 0x01000000, **kwargs)  # + CREATE_BREAKAWAY_FROM_JOB
-        except OSError:
-            proc = subprocess.Popen(cmd, creationflags=flags, **kwargs)  # the job forbids breakaway
-    else:
-        proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
-    _DETACHED.append(proc)  # never waited for: it outlives this call by design
+    proc, _launch = spawn_detached(cmd, cwd=str(root), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   env=dict(os.environ, **{RUNNER_TOKEN_ENV: token}), windows_relay_default=True)
+    _DETACHED.append(proc)
 
 
 _DETACHED = []
@@ -1063,6 +1070,9 @@ def _run_update_claimed(root: Path, task: str, db_id: str, run_id: str, run_dir:
             print("update runner: the journal has no update request for this run — refused", file=sys.stderr)
             return 1
         request_id = stage.get("request_id")
+        launch = child_launch_metadata()
+        if launch:
+            stage["background_launch"] = launch
         reason = ""
         from datetime import datetime, timezone
         if stage.get("outcome") != "requested":
@@ -1232,13 +1242,20 @@ def report_update(root: Path, task: str, db_id: str, db: dict, state: str, run, 
     return UNRESOLVED_EXIT
 
 
+def report_deferred_evidence(task: str, db_id: str) -> int:
+    print("=== safe_apply: итог обновления записан, бюджет оболочки истёк до оформления evidence; "
+          f"состояние: python scripts/safe_apply.py --task {task} --db {db_id} --apply-status ===")
+    return UPDATE_RUNNING_EXIT
+
+
 def wait_update(root: Path, task: str, db_id: str, run_id: str, seconds: float):
     end = time.monotonic() + max(0.0, seconds)
     while True:
-        state, run, stage = update_state(root, task, db_id, run_id)
-        if state not in ("running", "starting") or time.monotonic() >= end:
+        state, run, stage = update_state(root, task, db_id, run_id, fence_wait=0)
+        remaining = end - time.monotonic()
+        if state not in ("running", "starting") or remaining <= 0:
             return state, run, stage
-        time.sleep(0.5)
+        time.sleep(min(0.5, remaining))
 
 
 def apply_lock_path(root: Path, db_id: str) -> Path:
@@ -1259,7 +1276,7 @@ def _apply_in_progress(root: Path, db_id: str) -> bool:
 
 
 def run_phase_state(root: Path, db_id: str, run: dict):
-    """State of a run that has not reached the update stage (its load runs in the shell)."""
+    """State of a run that has not reached the update stage."""
     stages = run.get("stages", [])
     load = next((st for st in reversed(stages) if st.get("name") == "db-load-xml"), None)
     if _apply_in_progress(root, db_id) and not run.get("resolution"):
@@ -1276,7 +1293,7 @@ def run_phase_state(root: Path, db_id: str, run: dict):
     return "failed", load
 
 
-def apply_status(root: Path, task: str, db_id: str, db: dict, wait_seconds: int) -> int:
+def apply_status(root: Path, task: str, db_id: str, db: dict, wait_seconds: int, budget: ShellBudget = None) -> int:
     """--apply-status: the state of the CURRENT (latest) run of this task on this database —
     also while that run has not reached the update. Starts, claims and poisons nothing; after a
     confirmed update of the current run writes apply.json (same checks as the in-shell apply)."""
@@ -1310,7 +1327,13 @@ def apply_status(root: Path, task: str, db_id: str, db: dict, wait_seconds: int)
         print(f"=== safe_apply: прогон {run_id}: обновление БД не запускалось, исход загрузки — "
               f"{load.get('outcome') if load else 'нет'}; см. журнал и шаги восстановления ===")
         return UNRESOLVED_EXIT
-    state, run, stage = wait_update(root, task, db_id, run_id, min(max(wait_seconds, 0), STATUS_WAIT_LIMIT_SECONDS))
+    wait = min(max(wait_seconds, 0), STATUS_WAIT_LIMIT_SECONDS)
+    state, run, stage = wait_update(root, task, db_id, run_id, min(wait, budget.remaining()) if budget else wait)
+    if budget and budget.remaining() <= 0:
+        if state in ("running", "starting"):
+            return report_update(root, task, db_id, db, state, run, stage)
+        if state == "succeeded":
+            return report_deferred_evidence(task, db_id)
     kept = settle_continued_snapshot(root, task, db_id, run_id)
     if kept:
         print(f"ERROR: очистка снимка после --continue-run не выполнена: {kept}", file=sys.stderr)
@@ -1627,7 +1650,7 @@ def legacy_scope(root: Path, task: str, run: dict, repo_db: dict, objects: list[
 
 
 def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str, journal, pending, args,
-                    stage_budget, mode: str = "confirm", admitted_profile: str = "", started: float = None) -> int:
+                    stage_budget, budget: ShellBudget, mode: str = "confirm", admitted_profile: str = "") -> int:
     """mode confirm: --confirm-applied (closes a run whose load is confirmed; update not repeated).
     mode continue: --continue-run (a run whose load outcome is unknown: the load is confirmed on the
     main configuration, then UpdateDBCfg runs once under the same run_id; no second load)."""
@@ -1713,7 +1736,7 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
         return block(f"навык {verify_script} не поддерживает точечную сверку ({VERIFY_PROTOCOL_TOKEN}) — "
                      "обновите Harness; PowerShell не запускался")
     # 3. spec, review and the rest of the guard
-    if run_guard(task, db_id, config_src, files_rel, str(root), baseline=str(args.baseline), op="verify-loaded") != 0:
+    if run_guard(task, db_id, config_src, files_rel, str(root), baseline=str(args.baseline), op="verify-loaded", budget=budget) != 0:
         return block("guard не пройден (spec/review/scope/окружение)")
     # 4..8 hold the database against repository operations: a parallel unlock/commit cannot pass
     # between the capture check and the evidence/resolution written below
@@ -1725,12 +1748,12 @@ def confirm_applied(root: Path, task: str, db_id: str, db: dict, config_src: str
         return block(redact(str(exc)))
     try:
         code = _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
-                             plan_files, files_rel, skills_dir, block, hold, mode)
+                             plan_files, files_rel, skills_dir, block, hold, budget, mode)
     finally:
         hold.__exit__(None, None, None)
     if mode != "continue" or code != "continue":
         return code
-    return _continue_with_update(root, task, db_id, db, journal, run, plan_files, args, started, config_src)
+    return _continue_with_update(root, task, db_id, db, journal, run, plan_files, budget)
 
 
 CONTINUE_METHOD = "main-configuration-verified-after-unknown-load"
@@ -1767,19 +1790,14 @@ def _confirm_load(root, run, journal, attempt, basis, lock_basis, config_src, pl
     return "continue"
 
 
-def _continue_with_update(root, task, db_id, db, journal, run, plan_files, args, started, config_src="") -> int:
+def _continue_with_update(root, task, db_id, db, journal, run, plan_files, budget) -> int:
     """UpdateDBCfg of the SAME run, requested once (the run has no db-update stage), through the
     detached update runner; apply.json only after its confirmed outcome (settle_update)."""
     journal.run = run
-    remaining = (args.shell_budget_seconds - BUDGET_MARGIN_SECONDS - (time.monotonic() - started)
-                 if args.shell_budget_seconds and started is not None else None)
-    if remaining is not None and remaining < UPDATE_REQUEST_MIN_SECONDS:
-        print("=== safe_apply: загрузка подтверждена, но бюджета оболочки не хватает на запрос обновления; "
-              "повторите --continue-run (обновление ещё не запрашивалось) ===")
-        return BUDGET_EXIT
     try:
-        with journal_mutex(journal.path):   # the launch fence of any runner takes this mutex too
+        with journal_mutex(journal.path, min(JOURNAL_MUTEX_WAIT_SECONDS, budget.remaining())):
             journal.reload()
+            budget.timeout(float("inf"), UPDATE_REQUEST_MIN_SECONDS)
             old = _update_stage(journal.run)
             if old is not None:
                 # an earlier request of this run: only one that provably never started is superseded
@@ -1791,7 +1809,11 @@ def _continue_with_update(root, task, db_id, db, journal, run, plan_files, args,
                 old.update(outcome="not_started", superseded_at=_utc_now(),
                            reason=f"superseded by --continue-run: {proof}")
             stage, token = request_update(journal, root, task, db, plan_files)
-    except (OSError, ValueError, KeyError) as exc:
+    except InsufficientShellBudget:
+        print("=== safe_apply: загрузка подтверждена, но бюджета оболочки не хватает на запрос обновления; "
+              "повторите --continue-run (обновление ещё не запрашивалось) ===")
+        return BUDGET_EXIT
+    except (OSError, ValueError, KeyError, Busy) as exc:
         print(f"ERROR: запрос обновления не записан: {redact(str(exc))}; обновление БД не запускалось", file=sys.stderr)
         return UNRESOLVED_EXIT
     run_id = run["run_id"]
@@ -1804,8 +1826,12 @@ def _continue_with_update(root, task, db_id, db, journal, run, plan_files, args,
         _record_not_started(journal.path, run_id, stage["request_id"], f"runner could not be started: {exc}")
         print(f"ERROR: фоновый исполнитель обновления не запущен: {redact(str(exc))}", file=sys.stderr)
         return UNRESOLVED_EXIT
-    wait = remaining if remaining is not None else stage_timeout_seconds(db)
-    state, run, stage = wait_update(root, task, db_id, run_id, wait)
+    state, run, stage = wait_update(root, task, db_id, run_id, min(stage_timeout_seconds(db), budget.remaining()))
+    if budget.remaining() <= 0:
+        if state in ("running", "starting"):
+            return report_update(root, task, db_id, db, state, run, stage)
+        if state == "succeeded":
+            return report_deferred_evidence(task, db_id)
     kept = settle_continued_snapshot(root, task, db_id, run_id)
     code = report_update(root, task, db_id, db, state, run, stage)
     if kept:
@@ -1870,7 +1896,7 @@ def settle_continued_snapshot(root: Path, task: str, db_id: str, run_id: str) ->
 
 
 def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_budget,
-                  plan_files, files_rel, skills_dir, block, hold, mode="confirm"):
+                  plan_files, files_rel, skills_dir, block, hold, budget, mode="confirm"):
     global STAGE_TIMEOUT_SECONDS
     # 4. profile, scope and capture
     try:
@@ -1958,6 +1984,9 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
         why = (f"timed out after {STAGE_TIMEOUT_SECONDS} s" if code == STAGE_TIMEOUT_EXIT
                else f"PowerShell ended (exit {code}, signal {LAST_STAGE_SIGNAL}) without confirming that the Designer finished")
         keep_hold(why)
+        if code == STAGE_TIMEOUT_EXIT and STAGE_TIMEOUT_SECONDS < limit:
+            print("=== safe_apply: точечная сверка исчерпала общий бюджет; "
+                  f"состояние прогона: python scripts/safe_apply.py --task {task} --db {db_id} --apply-status ===")
         return block(f"точечная выгрузка: {why}; 1cv8 мог остаться. База остаётся занятой: убедитесь, что "
                      "Designer по этой базе не работает, затем "
                      f"python scripts/safe_repository.py --reconcile {hold.receipt_file} --reason \"<что проверено>\"")
@@ -2010,6 +2039,7 @@ def _confirm_held(root, task, db_id, db, config_src, journal, run, args, stage_b
                      + ": сверенный снимок больше не текущий")
     if mode == "continue":
         return _confirm_load(root, run, journal, attempt, basis, lock_basis, config_src, plan_files)
+    budget.timeout(float("inf"))
     # 7. evidence first (bound to the verified snapshot), then the journal resolution
     confirmation = {"method": CONFIRM_METHOD, "run_id": run.get("run_id"),
                     "verified_at": attempt["finished_at"], "evidence": attempt["evidence"],
@@ -2080,8 +2110,7 @@ def run_skill(skill_name: str, ps_args: list[str], skills_dir: Path) -> int:
             r = None
         try:
             if r is None:
-                r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                   timeout=STAGE_TIMEOUT_SECONDS, cwd=SKILL_CWD, env=env)
+                r = run_captured(cmd, timeout=STAGE_TIMEOUT_SECONDS, cwd=SKILL_CWD, env=env)
         except subprocess.TimeoutExpired as exc:
             for chunk in (exc.stdout, exc.stderr):
                 if chunk:
@@ -2127,13 +2156,16 @@ def validate_task_id_simple(task: str) -> bool:
 def main() -> int:
     held = []  # per call: the apply lock lives exactly as long as this call
     try:
-        return _main(held)
+        return _main(held, _PROCESS_STARTED if _PROCESS_STARTED is not None else time.monotonic())
+    except InsufficientShellBudget as exc:
+        print(f"ERROR: {exc}; следующий этап не запрошен. Состояние: --apply-status", file=sys.stderr)
+        return BUDGET_EXIT
     finally:
         for lock in held:
             lock.__exit__(None, None, None)
 
 
-def _main(held: list) -> int:
+def _main(held: list, started: float) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -2147,9 +2179,9 @@ def _main(held: list) -> int:
     parser.add_argument("--db", required=True, help="id базы из .v8-project.json")
     parser.add_argument("--project-root", default="", help="явный корень проекта (для тестов)")
     parser.add_argument("--dry-run", action="store_true", help="только проверки, без вызова skill")
-    parser.add_argument("--shell-budget-seconds", type=int, default=0,
-                        help="лимит внешней оболочки на весь вызов (напр. 570 при 600 с): этап, которому не "
-                             "хватает остатка, не запускается; лимит этапа урезается до остатка")
+    parser.add_argument("--shell-budget-seconds", type=int, default=DEFAULT_SHELL_SECONDS,
+                        help=f"общий срок оболочки от входа в safe_apply (по умолчанию {DEFAULT_SHELL_SECONDS} с); "
+                             "включает подготовку и ожидание фоновой операции")
     parser.add_argument("--resolve-unknown-outcome", default="",
                         help="после проверки человеком: что установлено о незавершённом этапе прошлого apply")
     parser.add_argument("--confirm-applied", action="store_true",
@@ -2174,22 +2206,20 @@ def _main(held: list) -> int:
                              "(явное подтверждение пользователя baseline sync repository → DB) | "
                              "stale (guard заблокирует apply)")
     args = parser.parse_args()
-    started = time.monotonic()
     if args.verify_timeout_seconds and (not (args.confirm_applied or args.continue_run)
                                         or not 60 <= args.verify_timeout_seconds <= 7200):
         print("ERROR: --verify-timeout-seconds: только с --confirm-applied, 60..7200", file=sys.stderr)
         return 2
-    if args.shell_budget_seconds and args.shell_budget_seconds < MIN_STAGE_SECONDS + BUDGET_MARGIN_SECONDS:
-        print(f"ERROR: --shell-budget-seconds < {MIN_STAGE_SECONDS + BUDGET_MARGIN_SECONDS}", file=sys.stderr)
+    if args.shell_budget_seconds < MIN_STAGE_SECONDS + EXIT_MARGIN_SECONDS:
+        print(f"ERROR: --shell-budget-seconds < {MIN_STAGE_SECONDS + EXIT_MARGIN_SECONDS}", file=sys.stderr)
         return 2
+    budget = ShellBudget(started, args.shell_budget_seconds)
 
     def stage_budget(name: str, limit: int = 0) -> int:
         """Timeout for the next stage, or 0 when the shell budget cannot cover a stage start.
         limit: this stage's own limit (default: the profile's apply stage limit)."""
         limit = limit or stage_limit
-        if not args.shell_budget_seconds:
-            return limit
-        remaining = int(args.shell_budget_seconds - BUDGET_MARGIN_SECONDS - (time.monotonic() - started))
+        remaining = int(budget.remaining())
         if remaining < MIN_STAGE_SECONDS:
             print(f"=== safe_apply: этап '{name}' НЕ запущен: остаток бюджета оболочки {max(remaining, 0)} с "
                   f"меньше {MIN_STAGE_SECONDS} с ===", flush=True)
@@ -2202,8 +2232,7 @@ def _main(held: list) -> int:
     if args.wait_seconds and not args.apply_status:
         print("ERROR: --wait-seconds: только с --apply-status", file=sys.stderr)
         return 2
-    others = (args.dry_run, args.confirm_applied, bool(args.resolve_unknown_outcome), args.baseline != "unknown",
-              bool(args.shell_budget_seconds))
+    others = (args.dry_run, args.confirm_applied, bool(args.resolve_unknown_outcome), args.baseline != "unknown")
     if args.continue_run and (args.confirm_applied or args.resolve_unknown_outcome or args.apply_status
                               or args.run_update_job or args.baseline != "unknown"):
         print("ERROR: --continue-run не сочетается с --confirm-applied/--resolve-unknown-outcome/--apply-status/--baseline",
@@ -2261,10 +2290,11 @@ def _main(held: list) -> int:
             print(f"ERROR: --wait-seconds: 0..{STATUS_WAIT_LIMIT_SECONDS}", file=sys.stderr)
             return 2
         # no apply lock: the apply that requested the update may still hold it while it waits
-        return apply_status(project_root_path, task, db_id, db, args.wait_seconds)
+        return apply_status(project_root_path, task, db_id, db, args.wait_seconds, budget)
 
     # 1a. Незавершённый apply: проверяется ДО guard и lock-refresh (платформа не запускается)
     global STAGE_TIMEOUT_SECONDS, SKILL_CWD, STAGE_MARKER, KEEPER_DIR, KEEPER_LIMIT, KEEPER_MASK
+    global KEEPER_JOURNAL, KEEPER_SHELL_END
     # one apply per database at a time: held until this process exits (kernel lock)
     import hashlib
     lock_path = apply_lock_path(project_root_path, db_id)
@@ -2314,9 +2344,9 @@ def _main(held: list) -> int:
                 print(f"ERROR: {busy}. Закрытие прогона не записано.", file=sys.stderr)
                 return UPDATE_RUNNING_EXIT
     if args.confirm_applied or args.continue_run:
-        return confirm_applied(project_root_path, task, db_id, db, config_src, journal, pending, args, stage_budget,
+        return confirm_applied(project_root_path, task, db_id, db, config_src, journal, pending, args, stage_budget, budget,
                                mode="continue" if args.continue_run else "confirm",
-                               admitted_profile=admitted_profile, started=started)
+                               admitted_profile=admitted_profile)
     if pending and not args.resolve_unknown_outcome:
         for _journal, run, why in pending:
             print(f"ERROR: незавершённый apply по базе '{db_id}' (задача {run.get('task')}, run {run.get('run_id')}): "
@@ -2386,7 +2416,7 @@ def _main(held: list) -> int:
         return 2
     try:
         guard_exit = run_guard(task, db_id, config_src, files_rel, project_root,
-                               baseline=str(getattr(args, "baseline", "unknown")), config_path=guard_profile)
+                               baseline=str(getattr(args, "baseline", "unknown")), config_path=guard_profile, budget=budget)
     finally:
         try:
             guard_profile.unlink()
@@ -2408,7 +2438,7 @@ def _main(held: list) -> int:
         from safe_repository import before_apply
         try:
             before_apply(project_root_path, db_id, task, plan_files, config_src, args.dry_run,
-                         config=profile_snapshot.cfg)
+                         config=profile_snapshot.cfg, budget=budget)
         except (ValueError, OSError) as exc:
             print(f"ERROR repository preflight: {exc}", file=sys.stderr)
             return 1
@@ -2495,6 +2525,8 @@ def _main(held: list) -> int:
     stage_dir = load_stage_dir(project_root_path, task, journal.run["run_id"])
     KEEPER_DIR, KEEPER_LIMIT = str(stage_dir), load_timeout_seconds(db)
     KEEPER_MASK = credential_values(db)
+    KEEPER_JOURNAL = journal
+    KEEPER_SHELL_END = budget.work_until
     STAGE_MARKER = str(stage_dir / "stage.marker")
     journal.stage.update(keeper_dir=str(stage_dir.relative_to(project_root_path)).replace("\\", "/"),
                          platform_limit_seconds=KEEPER_LIMIT)
@@ -2502,7 +2534,7 @@ def _main(held: list) -> int:
     try:
         load_exit = run_skill("db-load-xml", ps_args_load, skills_dir)
     finally:
-        KEEPER_DIR = None
+        KEEPER_DIR = KEEPER_SHELL_END = KEEPER_JOURNAL = None
     load_outcome = journal.finish(load_exit, LAST_STAGE_SIGNAL, require_finish=True)
     settle_load_snapshot(journal, project_root_path, config_src, snapshot_dir, load_outcome, plan_files)
     if load_outcome == "unknown" and load_exit != STAGE_TIMEOUT_EXIT:
@@ -2513,6 +2545,12 @@ def _main(held: list) -> int:
     if load_outcome in ("failed_no_signal", "unconfirmed_without_launch") and load_exit == 0:
         load_exit = 1  # success needs exit 0 AND the platform-started signal
     if load_exit == STAGE_TIMEOUT_EXIT:
+        if STAGE_TIMEOUT_SECONDS < stage_limit:
+            keeper = load_keeper_state(project_root_path, journal.stage)
+            if keeper["result"] is None and (keeper["alive"] or keeper["launchable"]):
+                print("=== safe_apply: загрузка выполняется в фоне; состояние: "
+                      f"python scripts/safe_apply.py --task {task} --db {db_id} --apply-status ===")
+                return UPDATE_RUNNING_EXIT
         print("=== safe_apply: load-xml — исход неизвестен; update НЕ запускался ===")
         return UNRESOLVED_EXIT
     if load_exit != 0:
@@ -2523,9 +2561,7 @@ def _main(held: list) -> int:
     # 7. db-update (UpdateDBCfg) — detached from the agent shell (see "Detached UpdateDBCfg").
     # The shell budget only decides whether the request can be made and how long this call waits;
     # the update itself is bounded by apply_update_timeout_seconds.
-    remaining = (args.shell_budget_seconds - BUDGET_MARGIN_SECONDS - (time.monotonic() - started)
-                 if args.shell_budget_seconds else None)
-    if remaining is not None and remaining < UPDATE_REQUEST_MIN_SECONDS:
+    if budget.remaining() < UPDATE_REQUEST_MIN_SECONDS:
         journal.skip("db-update", "shell budget exhausted before the update request")
         print("=== safe_apply: загрузка выполнена, обновление БД НЕ запускалось; следующий apply потребует "
               "сверки (--resolve-unknown-outcome) ===")
@@ -2547,8 +2583,9 @@ def _main(held: list) -> int:
         print(f"ERROR: фоновый исполнитель обновления не запущен: {redact(str(exc))}", file=sys.stderr)
         return UNRESOLVED_EXIT
     # from here on the runner owns the journal of this run: this call only reads it
-    wait = (remaining if remaining is not None else stage_limit)
-    state, run, stage = wait_update(project_root_path, task, db_id, run_id, wait)
+    state, run, stage = wait_update(project_root_path, task, db_id, run_id, min(stage_limit, budget.remaining()))
+    if state == "succeeded" and budget.remaining() <= 0:
+        return report_deferred_evidence(task, db_id)
     return report_update(project_root_path, task, db_id, db, state, run, stage)
 
 
