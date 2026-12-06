@@ -549,12 +549,15 @@ PowerShell, а закрытия каналов stdout/stderr; их унасле�
   они сохраняют действующее удержание базы и статус неподтверждённого исхода. Для точечной
   выгрузки `--apply-status` показывает прогон, а снятие удержания требует действующей проверки
   процессов и `safe_repository.py --reconcile`.
-- В журнале `background_launch` фиксируются способ запуска, флаги Windows и fallback.
-  Если Windows отклонила флаг breakaway, оболочка печатает WARN. Принятие флага показывает
-  результат вызова CreateProcess. Устойчивость к принудительному завершению дерева Kilo
-  проверяется отдельно. Промежуточный процесс Windows — эксперимент
-  `HARNESS_WINDOWS_BACKGROUND_RELAY=1`, по умолчанию выключен. Полевой сценарий для
-  установщика — `docs/experiments/probe_windows_background.py`.
+- На Windows исполнитель обновления и хранитель стадии по умолчанию запускаются через
+  промежуточный процесс (relay). `HARNESS_WINDOWS_BACKGROUND_RELAY=0` включает прямой запуск.
+  В двух полевых прогонах с 15-секундным таймаутом Kilo прямой воркер погиб вместе с командой,
+  хотя breakaway был принят, а воркер через relay дожил до 40 с и записал итог в обоих прогонах.
+  Полевой сценарий — `docs/experiments/probe_windows_background.py`.
+- В журнале `background_launch` поле `creation_flags` содержит флаги, с которыми создан воркер,
+  а `relay_creation_flags` — флаги промежуточного процесса и присутствует только при relay.
+  `breakaway_flag_accepted` показывает результат запуска с этим флагом для воркера при прямом
+  запуске и для промежуточного процесса при relay. При fallback оболочка печатает WARN.
 - Загрузка (`db-load-xml`) в ИБ с `repository.enabled` получает `/ConfigurationRepositoryF/N/P`
   из того же проверенного профиля, что и lock-refresh (`repository_support.profile(..., "lock")`:
   адрес, `username_env`/`password_env`, `credential_source` включая `windows-user-env`).

@@ -415,7 +415,8 @@ def _spawn_keeper(job: dict, env: dict) -> dict:
     """Keep the job on stdin: the arguments carry the user name."""
     cmd = [sys.executable, str(Path(__file__).resolve().parent / "stage_keeper.py")]
     proc, launch = spawn_detached(cmd, cwd=job.get("cwd") or None, stdin=subprocess.PIPE,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+                                 windows_relay_default=True)
     with proc.stdin:
         proc.stdin.write(json.dumps(job).encode("utf-8"))
     _DETACHED.append(proc)
@@ -1004,7 +1005,7 @@ def _spawn_update_runner(root: Path, task: str, db_id: str, run_id: str, token: 
            "--project-root", str(root), "--run-update-job", run_id]
     proc, _launch = spawn_detached(cmd, cwd=str(root), stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   env=dict(os.environ, **{RUNNER_TOKEN_ENV: token}))
+                                   env=dict(os.environ, **{RUNNER_TOKEN_ENV: token}), windows_relay_default=True)
     _DETACHED.append(proc)
 
 

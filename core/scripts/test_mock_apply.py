@@ -38,6 +38,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from scope_hash import compute_scope_hash
 import review_fingerprint
+from safe_apply import journal_path
+from shell_runtime import BREAKAWAY_FLAG, DETACHED_FLAGS, RELAY_ENV
 
 UNICODE_USERNAME = "Администратор"
 
@@ -211,7 +213,7 @@ def run_guard(guard_path: Path, cfg_path: Path, specs_dir: Path, control_dir: Pa
 
 
 def run_safe_apply(tdpath: Path, task_id: str, db_id: str,
-                   exit_codes: dict, dry_run: bool = False, cwd: str = None) -> tuple:
+                   exit_codes: dict, dry_run: bool = False, cwd: str = None, windows_relay: str = None) -> tuple:
     """Запустить safe_apply с fake skills. Возвращает (exit_code, call_log)."""
     log_file = create_fake_skills(tdpath, exit_codes)
     clear_call_log(log_file)
@@ -221,6 +223,9 @@ def run_safe_apply(tdpath: Path, task_id: str, db_id: str,
     if dry_run:
         cmd.append("--dry-run")
     env = dict(os.environ)
+    env.pop(RELAY_ENV, None)
+    if windows_relay is not None:
+        env[RELAY_ENV] = windows_relay
     env["MOCK_LOG_DIR"] = str(tdpath)
     for skill_name, code in exit_codes.items():
         env_key = skill_name.upper().replace("-", "_") + "_EXIT"
@@ -229,6 +234,23 @@ def run_safe_apply(tdpath: Path, task_id: str, db_id: str,
                        errors="replace", cwd=cwd or str(tdpath), env=env, timeout=60)
     log = read_call_log(log_file)
     return r.returncode, log
+
+
+def check_launch_journal(root: Path, task_id: str, method: str) -> list:
+    runs = json.loads(journal_path(root, task_id, "collector").read_text(encoding="utf-8"))["runs"]
+    stages = {stage["name"]: stage for stage in runs[-1]["stages"]}
+    results = []
+    for name in ("db-load-xml", "db-update"):
+        launch = stages.get(name, {}).get("background_launch", {})
+        fallback = launch.get("fallback")
+        flags = DETACHED_FLAGS if fallback else DETACHED_FLAGS | BREAKAWAY_FLAG
+        expected = {"method": method, "fallback": fallback, "breakaway_flag_accepted": not fallback,
+                    "creation_flags": DETACHED_FLAGS if method == "relay" else flags}
+        if method == "relay":
+            expected["relay_creation_flags"] = flags
+        results.append((f"{method}: {name} launch metadata",
+                        type(fallback) is bool and launch == expected, f"got={launch}"))
+    return results
 
 
 def get_arg_value(call: dict, param: str) -> str:
@@ -379,6 +401,16 @@ def main() -> int:
         else:
             for n in range(10):
                 results.append((f"arg checks (skipped, log short)", False, ""))
+
+        results.extend(check_launch_journal(tdpath, task_id, "relay"))
+        with tempfile.TemporaryDirectory(prefix="mock_apply_direct_") as direct_dir:
+            direct_root = Path(direct_dir)
+            direct_task = setup_test_env(direct_root)["task_id"]
+            rc, log = run_safe_apply(direct_root, direct_task, "collector", {}, windows_relay="0")
+            seq = [entry["skill"] for entry in log]
+            results.append(("direct opt-out: successful load and update",
+                            rc == 0 and seq == ["db-load-xml", "db-update"], f"exit={rc}, seq={seq}"))
+            results.extend(check_launch_journal(direct_root, direct_task, "direct"))
 
         # Error on load: only load called
         rc, log = run_safe_apply(tdpath, task_id, "collector", {"db-load-xml": 1})

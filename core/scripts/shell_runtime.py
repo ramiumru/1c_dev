@@ -80,7 +80,7 @@ def _drain(pipe, output):
             output.append(chunk)
 
 
-def spawn_detached(cmd, *, env=None, **kwargs):
+def spawn_detached(cmd, *, env=None, windows_relay_default=False, **kwargs):
     """Return the process and launch metadata. A breakaway flag accepted by CreateProcess
     does not establish that the process is outside all jobs or safe from a client tree kill.
     """
@@ -92,7 +92,7 @@ def spawn_detached(cmd, *, env=None, **kwargs):
 
     if os.name != "nt":
         return launch(cmd, {"method": "posix_session", "fallback": False}, start_new_session=True)
-    relay = env.get(RELAY_ENV) == "1"
+    relay = env.get(RELAY_ENV, "1" if windows_relay_default else "0") == "1"
     argv = [sys.executable, "-c", _RELAY, *cmd] if relay else cmd
 
     def windows_launch(flags, fallback):
