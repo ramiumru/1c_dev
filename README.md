@@ -49,7 +49,8 @@
 00_request → 01_context → 03_solution_spec (GATE, status: approved) → реализация → 05_test_scenarios → 06_change_report → review.md (verdict, для high-risk/перед apply)
 ```
 
-TASK-ID маркирует и папку спецификации, и комментарии в коде (`// ++ #TASK-ID`).
+TASK-ID задаёт папку спецификации. Для комментариев изменений BSL и текстов запросов
+используется бизнес-номер задачи: `// ++ #<номер задачи>` / `// -- #<номер задачи>`.
 Спецификация содержит машиночитаемый блок `status`/`risk`/`scope_hash`; разработка
 допускается только при `status: approved`; для `risk: high` обязателен независимый
 review (`1c-reviewer`, `pilot-control/<TASK-ID>/review.md`) перед применением. `1c-applier`
