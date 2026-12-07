@@ -6,7 +6,7 @@
 > MCP aliases (`metadata`, `code`, `platform_help`, `v8std`). MCP endpoint/credentials регистрируются
 > локально в конфигурации инструмента (`kilo.json`/`opencode.json`); project-specific `project_id`
 > и repository mapping задаются в локальном gitignored profile.
-> Корпоративный профиль (напр. erp) живёт только в локальной/корпоративной среде
+> Корпоративный профиль (напр. ERP) живёт только в локальной/корпоративной среде
 > (gitignored `projects/`, overlay/, `.dev.env`), никогда в публичном репозитории.
 
 ## Домен
