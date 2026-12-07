@@ -150,7 +150,7 @@ Task-брифе от `1c-do` (поле «Проект»); проект-спец�
   `{{CONTEXT_DIR}}/projects/<проект>/context.md` (проект из Task-брифа от `1c-do`).
 - **Источники** (основа + расширения) — из раздела «Источники» `context.md`, переданы в Task-брифе
   полем «Источники». Исходники читаются/правятся в `projects/<источник>/src/**` для **каждого**
-  источника из списка (напр. `projects/finance/src/**` + `projects/extfinance/src/**`).
+  источника из списка (напр. `projects/erp/src/**` + `projects/exterp/src/**`).
 - Per-project данные (objects-index, summaries, requirements, analyst-scope) — по полю «Проект» в
   `{{CONTEXT_DIR}}/projects/<проект>/`.
 - Детали платформы и общая схема — в `INSTRUCTIONS.md`.

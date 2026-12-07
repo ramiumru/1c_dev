@@ -123,7 +123,7 @@ content_hash: <вывод python scripts/review_fingerprint.py --task <TASK-ID>>
 
 [P2] Удалён вызов процедуры расчёта
 Конфигуратор: Обработки → <ИмяОбработки> → Модуль менеджера
-Файл: projects/finance/src/DataProcessors/<ИмяОбработки>/Ext/ManagerModule.bsl
+Файл: projects/erp/src/DataProcessors/<ИмяОбработки>/Ext/ManagerModule.bsl
 Место: Процедура РассчитатьСмету, строка 123 старой версии (родитель <SHA>~1)
 Замечание: удалён вызов <…>; это может привести к <…>.
 

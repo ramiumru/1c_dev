@@ -461,7 +461,7 @@ class ApplyBatchTests(unittest.TestCase):
         self.assertIn('обновление БД не подтверждено (not_started)', output)
 
     def test_inherited_output_handles_do_not_lose_a_finished_load(self):
-        """Windows pilot TASK-123125847: the platform finished (/DumpResult 0) but the stage waited for
+        """Windows pilot TASK-100003: the platform finished (/DumpResult 0) but the stage waited for
         the inherited stdout/stderr of a lingering descendant until its limit -> unknown/124."""
         started = time.monotonic()
         with patch.object(safe_apply, 'stage_timeout_seconds', return_value=60):

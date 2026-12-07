@@ -19,10 +19,10 @@
     самопроверка по developer-verification.md обязательна, компиляцию не выдумывать.
   - `implementation` — правка конфигурации: полный существующий flow (SDD для нетривиальных,
     triage для тривиальных); требуется writable локальный source.
-- **Проект** (определён на шаге 1.5) — логический проект (напр. `finance`). Per-project данные
+- **Проект** (определён на шаге 1.5) — логический проект (напр. `erp`). Per-project данные
   исполнители читают в `{{CONTEXT_DIR}}/projects/<проект>/` (context.md, objects-index.md,
   summaries/, requirements/, analyst-scope.md).
-- **Источники** — список из раздела «Источники» `context.md` (напр. `[finance, extfinance]`).
+- **Источники** — список из раздела «Источники» `context.md` (напр. `[erp, exterp]`).
   Исполнители читают `projects/<источник>/src/**` для **каждого** источника из списка.
 - **Sources** — доступные MCP sources (`metadata`/`code`/`platform_help`/`standards`) из
   машиночитаемого блока `sources` в `context.md` (для приоритета поиска; политика —

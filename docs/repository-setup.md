@@ -1,6 +1,6 @@
 # Мастер настройки хранилища
 
-В установленном workspace попросите **1c-do**: «Настрой хранилище для finance-dev.
+В установленном workspace попросите **1c-do**: «Настрой хранилище для erp-dev.
 Сначала покажи план. Пароль в чат не передаю». Мастер работает с существующей базой
 в `.v8-project.json`; создание базы и изменение её подключения в этот маршрут не входят.
 
@@ -13,7 +13,7 @@
 Из корня установленного проекта (подтверждённый `py -3` можно использовать вместо `python`):
 
 ```powershell
-python scripts/repository_setup.py check --db finance-dev
+python scripts/repository_setup.py check --db erp-dev
 ```
 
 `needs_setup` означает неполноту профиля. `configured` означает корректность локальных
@@ -23,7 +23,7 @@ python scripts/repository_setup.py check --db finance-dev
 Подготовьте план с настоящими значениями вместо примеров:
 
 ```powershell
-python scripts/repository_setup.py plan --db finance-dev --v8path "C:\Program Files\1cv8\8.3.xx.xxxx\bin\1cv8.exe" --repository-path "tcp://repository-server/dev" --repository-environment dev --username-env ONEC_REPOSITORY_USER --password-env ONEC_REPOSITORY_PASSWORD --comment-policy-file ".kilo/context/projects/_corporate/repository-comment.json"
+python scripts/repository_setup.py plan --db erp-dev --v8path "C:\Program Files\1cv8\8.3.xx.xxxx\bin\1cv8.exe" --repository-path "tcp://repository-server/dev" --repository-environment dev --username-env ONEC_REPOSITORY_USER --password-env ONEC_REPOSITORY_PASSWORD --comment-policy-file ".kilo/context/projects/_corporate/repository-comment.json"
 ```
 
 Адрес хранилища может быть `tcp://...`, `http://...`, `https://...` либо абсолютным

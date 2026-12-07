@@ -311,11 +311,11 @@ INCOMPATIBLE_EXIT = 6
 UNRESOLVED_EXIT = 3
 OPERATOR_EXIT = 7  # a step that needs the operator's own terminal was requested by an agent
 BUDGET_EXIT = 4
-# --- Detached UpdateDBCfg (pilot 123125840: UpdateDBCfg ran ~95 min, the agent shell ended long
+# --- Detached UpdateDBCfg (pilot 100002: UpdateDBCfg ran ~95 min, the agent shell ended long
 # before, the journal kept "started"). The update runs in a runner detached from the agent shell;
 # the shell budget bounds only how long one call WAITS, the update has its own limit.
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 14400  # profile: apply_update_timeout_seconds (60..86400)
-# --- Kept load (pilot TASK-123125847: the platform finished, the shell waited on inherited output
+# --- Kept load (pilot TASK-100003: the platform finished, the shell waited on inherited output
 # handles until its 540 s limit, the journal got unknown/124 without reading the signal). The load
 # runs under stage_keeper.py: output to files, wait on the PowerShell process, its own platform limit,
 # result.json in the run's stage directory. The shell only waits (stage limit / shell budget).

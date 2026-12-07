@@ -95,7 +95,7 @@ elif stage == 'dump':
         out_text = 'Соединение с хранилищем конфигурации не установлено\n'
     if mode == 'auth_out':       # a line the skill does not classify; exit 0, /DumpResult 0
         out_text = 'Ошибка аутентификации пользователя хранилища конфигурации\n'
-    if mode == 'auth_repo':      # TASK-123125847 as the installer saw it: exit 0, /DumpResult 0,
+    if mode == 'auth_repo':      # TASK-100003 as the installer saw it: exit 0, /DumpResult 0,
         out_text = ('Authentication error!\n'    # files dumped, ok=false / completed=false
                     'Соединение с хранилищем конфигурации не установлено\n')
     if mode == 'auth_en_upper':  # the skill does not classify it: its report says completed=true

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Point check of the main configuration: XML dumps that differ only in insignificant formatting.
 
-TASK 123125847: the platform re-serialised a Form.xml (17 tabs added in inter-element indentation,
+TASK 100003: the platform re-serialised a Form.xml (17 tabs added in inter-element indentation,
 3 LF -> CRLF); 320 elements, attributes, child order and the query text identical. Fictional,
 anonymised fixtures below. Only those two changes are accepted. Negative cases: the query text, a
 field, the order of elements and attributes, leaf and mixed-content whitespace, xml:space, a
@@ -273,7 +273,7 @@ class VerifiedFileComparison(unittest.TestCase):
             self.assertIn('verify.json отсутствует', safe_apply.verification_failure(evidence, {}, 0, 'platform-finished'))
             bad = {'completed': False, 'steps': [{'step': 'dump-main', 'exit': 0, 'dump_result': 1}]}
             self.assertIn('completed=false', safe_apply.verification_failure(evidence, bad, 1, 'platform-finished'))
-            # TASK-123125847 (installer): exit 0, /DumpResult 0, ok=false, completed=false
+            # TASK-100003 (installer): exit 0, /DumpResult 0, ok=false, completed=false
             real = {'completed': False, 'steps': [{'step': 'dump-main', 'exit': 0, 'dump_result': 0, 'ok': False}]}
             self.assertIn('ok false', safe_apply.verification_failure(evidence, real, 1, 'platform-finished'))
             self.assertIn('ok false', safe_apply.verification_failure(
