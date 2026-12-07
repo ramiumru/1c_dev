@@ -29,12 +29,12 @@ db-*, web-*.
 
 ## Порядок вызова
 `skill` (загрузить SKILL.md нужного скилла для параметров/DSL) →
-`bash` (`powershell.exe -NoProfile -File {{SKILLS_DIR}}/<skill>/scripts/<script>.ps1 <параметры>`).
+`bash` (`powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILLS_DIR}}/<skill>/scripts/<script>.ps1 <параметры>`).
 ObjectPath — по `INSTRUCTIONS.md`, раздел «Маппинг типов 1С → пути».
 После правки XML — `*-validate`.
 
 В некоторых SKILL.md (напр. `form-validate`) указаны `python … <script>.py`-команды
 (cross-platform fallback). Они НЕ входят в bash whitelist —
-выполнять только `powershell.exe -NoProfile -File … <script>.ps1`-команды из SKILL.md.
+выполнять только `powershell.exe -NoProfile -ExecutionPolicy Bypass -File … <script>.ps1`-команды из SKILL.md.
 Python-команды игнорировать; если функция `.py` не покрыта `.ps1` (напр.
 `check-form-structure.py`) — проверить вручную или отметить в «Допущения / Что проверить».

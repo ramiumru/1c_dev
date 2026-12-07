@@ -264,6 +264,39 @@ class RepositoryTests(unittest.TestCase):
         (self.root / files[0]).write_text('changed')
         with self.assertRaises(ValueError): support.check_publication_evidence(self.root, self.task, db, self.objects, False)
 
+    def test_archiving_closed_spec_preserves_history_but_requires_fresh_evidence(self):
+        from safe_apply import ApplyJournal, evidence_run_problem
+
+        src = 'projects/pet/src'
+        module = f'{src}/CommonModules/Example/Ext/Module.bsl'
+        spec = self.root / f'specs/{self.task}/03_solution_spec.md'
+        for path in (
+            self.root / module, spec, spec.with_name('06_change_report.md'),
+            self.root / f'pilot-control/{self.task}/review.md',
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('first scenario', encoding='utf-8')
+        journal = ApplyJournal(self.root, self.task, 'test')
+        journal.begin_run()
+        for stage in ('db-load-xml', 'db-update'):
+            journal.start(stage, 60)
+            journal.finish(0, 'platform-finished', require_finish=True)
+        run_id = journal.run['run_id']
+        support.record_apply(self.root, self.task, 'test', [module], src, run_id=run_id)
+        proof = support.receipt_root(self.root, self.task) / 'apply.json'
+        preserved = (journal.path.read_bytes(), proof.read_bytes())
+        db = self.profile()
+        self.assertIn('unchanged', support.check_publication_evidence(self.root, self.task, db, self.objects, False))
+
+        original = spec.read_bytes()
+        archive = spec.rename(spec.with_name('03_solution_spec.archive-20260101-000000.md'))
+        spec.write_text('next scenario', encoding='utf-8')
+        self.assertEqual(archive.read_bytes(), original)
+        self.assertEqual((journal.path.read_bytes(), proof.read_bytes()), preserved)
+        self.assertEqual(evidence_run_problem(self.root, self.task, 'test', run_id), '')
+        with self.assertRaisesRegex(ValueError, 'source/spec/review changed after apply'):
+            support.check_publication_evidence(self.root, self.task, db, self.objects, False)
+
     def test_runner_env_names_only_and_durable_sanitized_results(self):
         def fake(args, **kwargs):
             self.assertNotIn('fixture-secret', ' '.join(args))

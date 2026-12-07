@@ -57,110 +57,110 @@ permission:
     ".opencode/logs/1c-developer/**": allow
   bash:
     "*": deny
-    "powershell.exe -NoProfile -File .opencode/skills/cf-edit/scripts/cf-edit.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cf-edit/scripts/cf-edit.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cf-info/scripts/cf-info.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cf-info/scripts/cf-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cf-init/scripts/cf-init.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cf-init/scripts/cf-init.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cf-validate/scripts/cf-validate.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cf-validate/scripts/cf-validate.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cfe-borrow/scripts/cfe-borrow.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cfe-borrow/scripts/cfe-borrow.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cfe-diff/scripts/cfe-diff.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cfe-diff/scripts/cfe-diff.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cfe-init/scripts/cfe-init.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cfe-init/scripts/cfe-init.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cfe-patch-method/scripts/cfe-patch-method.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cfe-patch-method/scripts/cfe-patch-method.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cfe-validate/scripts/cfe-validate.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cfe-validate/scripts/cfe-validate.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-add/scripts/form-add.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-add/scripts/form-add.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-compile/scripts/form-compile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-compile/scripts/form-compile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-decompile/scripts/form-decompile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-decompile/scripts/form-decompile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-edit/scripts/form-edit.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-edit/scripts/form-edit.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-info/scripts/form-info.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-info/scripts/form-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-remove/scripts/remove-form.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-remove/scripts/remove-form.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-validate/scripts/form-validate.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-validate/scripts/form-validate.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/help-add/scripts/add-help.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/help-add/scripts/add-help.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/interface-edit/scripts/interface-edit.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/interface-edit/scripts/interface-edit.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/interface-validate/scripts/interface-validate.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/interface-validate/scripts/interface-validate.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-compile/scripts/meta-compile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-compile/scripts/meta-compile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-decompile/scripts/meta-decompile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-decompile/scripts/meta-decompile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-edit/scripts/meta-edit.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-edit/scripts/meta-edit.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-info/scripts/meta-info.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-info/scripts/meta-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-remove/scripts/meta-remove.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-remove/scripts/meta-remove.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-validate/scripts/meta-validate.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-validate/scripts/meta-validate.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/mxl-compile/scripts/mxl-compile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/mxl-compile/scripts/mxl-compile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/mxl-decompile/scripts/mxl-decompile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/mxl-decompile/scripts/mxl-decompile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/mxl-info/scripts/mxl-info.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/mxl-info/scripts/mxl-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/mxl-validate/scripts/mxl-validate.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/mxl-validate/scripts/mxl-validate.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/role-compile/scripts/role-compile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/role-compile/scripts/role-compile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/role-info/scripts/role-info.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/role-info/scripts/role-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/role-validate/scripts/role-validate.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/role-validate/scripts/role-validate.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/skd-compile/scripts/skd-compile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/skd-compile/scripts/skd-compile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/skd-decompile/scripts/skd-decompile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/skd-decompile/scripts/skd-decompile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/skd-edit/scripts/skd-edit.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/skd-edit/scripts/skd-edit.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/skd-info/scripts/skd-info.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/skd-info/scripts/skd-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/skd-validate/scripts/skd-validate.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/skd-validate/scripts/skd-validate.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/subsystem-compile/scripts/subsystem-compile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/subsystem-compile/scripts/subsystem-compile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/subsystem-edit/scripts/subsystem-edit.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/subsystem-edit/scripts/subsystem-edit.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/subsystem-info/scripts/subsystem-info.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/subsystem-info/scripts/subsystem-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/subsystem-validate/scripts/subsystem-validate.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/subsystem-validate/scripts/subsystem-validate.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/support-edit/scripts/support-edit.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/support-edit/scripts/support-edit.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/template-add/scripts/add-template.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/template-add/scripts/add-template.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/template-remove/scripts/remove-template.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/template-remove/scripts/remove-template.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/xdto-compile/scripts/xdto-compile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/xdto-compile/scripts/xdto-compile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/xdto-decompile/scripts/xdto-decompile.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/xdto-decompile/scripts/xdto-decompile.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/xdto-edit/scripts/xdto-edit.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/xdto-edit/scripts/xdto-edit.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/xdto-info/scripts/xdto-info.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/xdto-info/scripts/xdto-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/xdto-validate/scripts/xdto-validate.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/xdto-validate/scripts/xdto-validate.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/epf-init/scripts/init.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/epf-init/scripts/init.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/epf-validate/scripts/epf-validate.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/epf-validate/scripts/epf-validate.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/erf-init/scripts/init.ps1": allow
-    "powershell.exe -NoProfile -File .opencode/skills/erf-init/scripts/init.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cf-edit/scripts/cf-edit.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cf-edit/scripts/cf-edit.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cf-info/scripts/cf-info.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cf-info/scripts/cf-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cf-init/scripts/cf-init.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cf-init/scripts/cf-init.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cf-validate/scripts/cf-validate.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cf-validate/scripts/cf-validate.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cfe-borrow/scripts/cfe-borrow.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cfe-borrow/scripts/cfe-borrow.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cfe-diff/scripts/cfe-diff.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cfe-diff/scripts/cfe-diff.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cfe-init/scripts/cfe-init.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cfe-init/scripts/cfe-init.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cfe-patch-method/scripts/cfe-patch-method.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cfe-patch-method/scripts/cfe-patch-method.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cfe-validate/scripts/cfe-validate.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cfe-validate/scripts/cfe-validate.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-add/scripts/form-add.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-add/scripts/form-add.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-compile/scripts/form-compile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-compile/scripts/form-compile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-decompile/scripts/form-decompile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-decompile/scripts/form-decompile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-edit/scripts/form-edit.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-edit/scripts/form-edit.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-info/scripts/form-info.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-info/scripts/form-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-remove/scripts/remove-form.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-remove/scripts/remove-form.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-validate/scripts/form-validate.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-validate/scripts/form-validate.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/help-add/scripts/add-help.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/help-add/scripts/add-help.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/interface-edit/scripts/interface-edit.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/interface-edit/scripts/interface-edit.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/interface-validate/scripts/interface-validate.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/interface-validate/scripts/interface-validate.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-compile/scripts/meta-compile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-compile/scripts/meta-compile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-decompile/scripts/meta-decompile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-decompile/scripts/meta-decompile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-edit/scripts/meta-edit.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-edit/scripts/meta-edit.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-info/scripts/meta-info.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-info/scripts/meta-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-remove/scripts/meta-remove.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-remove/scripts/meta-remove.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-validate/scripts/meta-validate.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-validate/scripts/meta-validate.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/mxl-compile/scripts/mxl-compile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/mxl-compile/scripts/mxl-compile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/mxl-decompile/scripts/mxl-decompile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/mxl-decompile/scripts/mxl-decompile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/mxl-info/scripts/mxl-info.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/mxl-info/scripts/mxl-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/mxl-validate/scripts/mxl-validate.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/mxl-validate/scripts/mxl-validate.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/role-compile/scripts/role-compile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/role-compile/scripts/role-compile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/role-info/scripts/role-info.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/role-info/scripts/role-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/role-validate/scripts/role-validate.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/role-validate/scripts/role-validate.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/skd-compile/scripts/skd-compile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/skd-compile/scripts/skd-compile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/skd-decompile/scripts/skd-decompile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/skd-decompile/scripts/skd-decompile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/skd-edit/scripts/skd-edit.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/skd-edit/scripts/skd-edit.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/skd-info/scripts/skd-info.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/skd-info/scripts/skd-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/skd-validate/scripts/skd-validate.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/skd-validate/scripts/skd-validate.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/subsystem-compile/scripts/subsystem-compile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/subsystem-compile/scripts/subsystem-compile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/subsystem-edit/scripts/subsystem-edit.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/subsystem-edit/scripts/subsystem-edit.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/subsystem-info/scripts/subsystem-info.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/subsystem-info/scripts/subsystem-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/subsystem-validate/scripts/subsystem-validate.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/subsystem-validate/scripts/subsystem-validate.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/support-edit/scripts/support-edit.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/support-edit/scripts/support-edit.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/template-add/scripts/add-template.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/template-add/scripts/add-template.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/template-remove/scripts/remove-template.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/template-remove/scripts/remove-template.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/xdto-compile/scripts/xdto-compile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/xdto-compile/scripts/xdto-compile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/xdto-decompile/scripts/xdto-decompile.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/xdto-decompile/scripts/xdto-decompile.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/xdto-edit/scripts/xdto-edit.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/xdto-edit/scripts/xdto-edit.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/xdto-info/scripts/xdto-info.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/xdto-info/scripts/xdto-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/xdto-validate/scripts/xdto-validate.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/xdto-validate/scripts/xdto-validate.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/epf-init/scripts/init.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/epf-init/scripts/init.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/epf-validate/scripts/epf-validate.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/epf-validate/scripts/epf-validate.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/erf-init/scripts/init.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/erf-init/scripts/init.ps1 *": allow
     "python scripts/bsl-check.py *": allow
     "py -3 scripts/bsl-check.py *": allow
     "python scripts/development_preflight.py *": allow

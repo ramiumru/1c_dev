@@ -52,7 +52,7 @@ allowed-tools:
 ## Команда
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/db-load-dt.ps1" <параметры>
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/db-load-dt.ps1 <параметры>
 ```
 
 ### Параметры скрипта
@@ -80,10 +80,10 @@ powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/db-load-dt.ps1" <пара
 
 ```powershell
 # Файловая база
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/db-load-dt.ps1" -InfoBasePath "C:\Bases\MyDB" -UserName "Admin" -InputFile "C:\backup\base.dt"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/db-load-dt.ps1 -InfoBasePath "C:\Bases\MyDB" -UserName "Admin" -InputFile "C:\backup\base.dt"
 
 # Серверная база с ускорением загрузки
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/db-load-dt.ps1" -InfoBaseServer "srv01" -InfoBaseRef "MyApp_Test" -UserName "Admin" -Password "secret" -InputFile "base.dt" -JobsCount 4
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/db-load-dt.ps1 -InfoBaseServer "srv01" -InfoBaseRef "MyApp_Test" -UserName "Admin" -Password "secret" -InputFile "base.dt" -JobsCount 4
 ```
 
 ## Связанные навыки

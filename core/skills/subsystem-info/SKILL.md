@@ -23,7 +23,7 @@ allowed-tools:
 | `OutFile` | Записать результат в файл (UTF-8 BOM) |
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/subsystem-info.ps1" -SubsystemPath "<путь>"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/subsystem-info.ps1 -SubsystemPath "<путь>"
 ```
 
 ## Пять режимов

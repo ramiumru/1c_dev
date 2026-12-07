@@ -24,7 +24,7 @@ allowed-tools:
 | `NoValidate` | Пропустить авто-валидацию |
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/subsystem-compile.ps1" -Value '<json>' -OutputDir '<ConfigDir>'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/subsystem-compile.ps1 -Value '<json>' -OutputDir '<ConfigDir>'
 ```
 
 ## JSON-определение

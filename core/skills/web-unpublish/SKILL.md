@@ -35,7 +35,7 @@ allowed-tools:
 ## Команда
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/web-unpublish.ps1" <параметры>
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/web-unpublish.ps1 <параметры>
 ```
 
 ### Параметры скрипта
@@ -52,11 +52,11 @@ powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/web-unpublish.ps1" <па�
 
 ```powershell
 # Удалить одну публикацию
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/web-unpublish.ps1" -AppName "bpdemo"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/web-unpublish.ps1 -AppName "bpdemo"
 
 # Удалить все публикации
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/web-unpublish.ps1" -All
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/web-unpublish.ps1 -All
 
 # С указанием пути
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/web-unpublish.ps1" -AppName "mydb" -ApachePath "C:\tools\apache24"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/web-unpublish.ps1 -AppName "mydb" -ApachePath "C:\tools\apache24"
 ```

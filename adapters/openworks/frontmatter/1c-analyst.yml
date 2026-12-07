@@ -47,15 +47,15 @@ permission:
     "*": deny
     "python scripts/scope_hash.py --spec *": allow
     "py -3 scripts/scope_hash.py --spec *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/meta-info/scripts/meta-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/form-info/scripts/form-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/mxl-info/scripts/mxl-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/skd-info/scripts/skd-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/xdto-info/scripts/xdto-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/role-info/scripts/role-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/subsystem-info/scripts/subsystem-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cf-info/scripts/cf-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .opencode/skills/cfe-diff/scripts/cfe-diff.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/meta-info/scripts/meta-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/form-info/scripts/form-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/mxl-info/scripts/mxl-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/skd-info/scripts/skd-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/xdto-info/scripts/xdto-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/role-info/scripts/role-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/subsystem-info/scripts/subsystem-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cf-info/scripts/cf-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .opencode/skills/cfe-diff/scripts/cfe-diff.ps1 *": allow
   task: deny
   webfetch: deny
   websearch: deny

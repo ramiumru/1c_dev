@@ -47,15 +47,15 @@ permission:
     "*": deny
     "python scripts/scope_hash.py --spec *": allow
     "py -3 scripts/scope_hash.py --spec *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/meta-info/scripts/meta-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/form-info/scripts/form-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/mxl-info/scripts/mxl-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/skd-info/scripts/skd-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/xdto-info/scripts/xdto-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/role-info/scripts/role-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/subsystem-info/scripts/subsystem-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/cf-info/scripts/cf-info.ps1 *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/cfe-diff/scripts/cfe-diff.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/meta-info/scripts/meta-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/form-info/scripts/form-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/mxl-info/scripts/mxl-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/skd-info/scripts/skd-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/xdto-info/scripts/xdto-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/role-info/scripts/role-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/subsystem-info/scripts/subsystem-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/cf-info/scripts/cf-info.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/cfe-diff/scripts/cfe-diff.ps1 *": allow
   task: deny
   webfetch: deny
   websearch: deny

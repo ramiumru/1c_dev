@@ -315,4 +315,6 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    from harness_exit import run_cli
+
+    run_cli(main)

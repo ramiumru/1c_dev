@@ -2590,4 +2590,6 @@ def _main(held: list, started: float) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from harness_exit import run_cli
+
+    run_cli(main)

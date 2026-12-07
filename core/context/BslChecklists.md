@@ -100,7 +100,7 @@ java -jar tools/bsl-language-server.jar analyze -r json -o tools/bsl-diagnostics
 ### Примечание об окружении агентов
 
 У агентов `1c-analyst` и `1c-developer` доступен `bash` через whitelist
-скилл-скриптов (`powershell.exe -NoProfile -File .kilo/skills/<skill>/...`):
+скилл-скриптов (`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/<skill>/...`):
 - `1c-analyst` — 9 info-скиллов (read-only анализ структуры: `meta-info`,
   `form-info` и др.);
 - `1c-developer` — ~58 скиллов (info + edit/compile/validate/decompile).

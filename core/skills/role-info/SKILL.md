@@ -22,7 +22,7 @@ allowed-tools:
 ## Запуск скрипта
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/role-info.ps1" -RightsPath <path> -OutFile <output.txt>
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/role-info.ps1 -RightsPath <path> -OutFile <output.txt>
 ```
 
 ### Параметры

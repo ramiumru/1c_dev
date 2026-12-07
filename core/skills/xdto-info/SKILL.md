@@ -29,7 +29,7 @@ allowed-tools:
 | `OutFile` | нет | Записать результат в файл (UTF-8 BOM) |
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/xdto-info.ps1" -PackagePath "<путь>"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/xdto-info.ps1 -PackagePath "<путь>"
 ```
 
 ## Что показывает

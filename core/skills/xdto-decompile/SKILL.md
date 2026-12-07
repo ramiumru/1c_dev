@@ -21,7 +21,7 @@ allowed-tools:
 | `OutFile` | нет | Записать схему в файл (UTF-8 с BOM). Без него — вывод в stdout |
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/xdto-decompile.ps1" -PackagePath "<путь>"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/xdto-decompile.ps1 -PackagePath "<путь>"
 ```
 
 Примеры:
