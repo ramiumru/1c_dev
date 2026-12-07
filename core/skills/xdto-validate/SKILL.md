@@ -24,7 +24,7 @@ allowed-tools:
 | `OutFile` | нет | Записать отчёт в файл |
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/xdto-validate.ps1" -PackagePath "<путь>"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/xdto-validate.ps1 -PackagePath "<путь>"
 ```
 
 `[ERROR]` — платформа такой пакет не примет либо примет неправильно.

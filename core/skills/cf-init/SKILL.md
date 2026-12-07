@@ -24,7 +24,7 @@ allowed-tools:
 | `CompatibilityMode` | Режим совместимости (default: `Version8_3_24`) |
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/cf-init.ps1" -Name "МояКонфигурация"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/cf-init.ps1 -Name "МояКонфигурация"
 ```
 
 ## Примеры

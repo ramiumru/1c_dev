@@ -62,7 +62,7 @@ def decide_command(rules, command):
 def cases(skills):
     s = skills
     common_negative = ['Get-Date', 'git push origin main', 'python -c "print(1)"',
-                       'python scripts/evil_script.py', f'powershell.exe -NoProfile -File {s}/db-load-xml/scripts/db-load-xml.ps1 -InfoBasePath C:\\Bases\\Prod -ConfigDir projects/x/src -Mode Full']
+                       'python scripts/evil_script.py', f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/db-load-xml/scripts/db-load-xml.ps1 -InfoBasePath C:\\Bases\\Prod -ConfigDir projects/x/src -Mode Full']
     return {
         '1c-applier': {
             'allow': ['python scripts/safe_apply.py --task TASK-1 --db test',
@@ -74,7 +74,7 @@ def cases(skills):
                       'py -3 scripts/safe_apply.py --task TASK-1 --db test --apply-status --wait-seconds 300',
                       'python scripts/applier_guard.py --task TASK-1 --db test --op load-xml',
                       'python scripts/bsl-check.py projects/x/src/M.bsl',
-                      f'powershell.exe -NoProfile -File {s}/db-dump-xml/scripts/db-dump-xml.ps1 -InfoBasePath C:\\Bases\\Dev -ConfigDir out'],
+                      f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/db-dump-xml/scripts/db-dump-xml.ps1 -InfoBasePath C:\\Bases\\Dev -ConfigDir out'],
             'deny': common_negative + [
                 'python scripts/safe_apply.py --task TASK-1 --db test --resolve-unknown-outcome "checked: no 1cv8"',
                 'python scripts/safe_apply.py --task TASK-1 --db test --resolve-unknown-outcome="checked: no 1cv8"',
@@ -85,8 +85,8 @@ def cases(skills):
                 'python scripts/stage_keeper.py',
                 'py -3 scripts/stage_keeper.py',
                 'py -3 scripts/safe_apply.py --run-update-job=0123456789ab --task TASK-1 --db test',
-                f'powershell.exe -NoProfile -File {s}/db-dump-xml/scripts/../../db-load-xml/scripts/db-load-xml.ps1 -InfoBasePath x',
-                f'powershell.exe -NoProfile -File {s}/db-update/scripts/db-update.ps1 -InfoBasePath x',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/db-dump-xml/scripts/../../db-load-xml/scripts/db-load-xml.ps1 -InfoBasePath x',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/db-update/scripts/db-update.ps1 -InfoBasePath x',
                 'python scripts/safe_apply.py --task TASK-1 --db test; Remove-Item -Recurse projects',
                 'python scripts/safe_repository.py --db test --operation unlock']},
         '1c-repository': {
@@ -110,30 +110,37 @@ def cases(skills):
                 'python scripts/repository_setup.py save --db test --allow-write yes --approve abc',
                 'python scripts/safe_apply.py --task TASK-1 --db test']},
         '1c-developer': {
-            'allow': [f'powershell.exe -NoProfile -File {s}/form-add/scripts/form-add.ps1 -ObjectPath x -FormName F',
-                      f'powershell.exe -NoProfile -File {s}/meta-edit/scripts/meta-edit.ps1 -Path x',
-                      f'powershell.exe -NoProfile -File {s}/template-add/scripts/add-template.ps1 -Name T',
-                      f'powershell.exe -NoProfile -File {s}/epf-init/scripts/init.ps1 -Name E',
+            'allow': [f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/form-add/scripts/form-add.ps1 -ObjectPath x -FormName F',
+                      f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/form-validate/scripts/form-validate.ps1 -FormPath x',
+                      f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/meta-edit/scripts/meta-edit.ps1 -Path x',
+                      f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/template-add/scripts/add-template.ps1 -Name T',
+                      f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/epf-init/scripts/init.ps1 -Name E',
                       'python scripts/bsl-check.py projects/x/src/M.bsl',
                       'python scripts/development_preflight.py --project x'],
             'deny': common_negative + [
-                f'powershell.exe -NoProfile -File {s}/form-add/../db-load-xml/scripts/db-load-xml.ps1 -InfoBasePath x',
-                f'powershell.exe -NoProfile -File {s}/form-add/scripts/../../db-update/scripts/db-update.ps1 -InfoBasePath x',
-                f'powershell.exe -NoProfile -File {s}/cf-init/scripts/cf-init.ps1/../../../db-load-xml/scripts/db-load-xml.ps1',
-                f'powershell.exe -NoProfile -File {s}/form-add/scripts/form-add.ps1 x; Remove-Item -Recurse projects',
+                f'powershell.exe -NoProfile -File {s}/form-validate/scripts/form-validate.ps1 -FormPath x',
+                f'powershell -NoProfile -ExecutionPolicy Bypass -File "{s}/form-validate/scripts/form-validate.ps1" -FormPath x',
+                'powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/unapproved.ps1',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/form-add/../db-load-xml/scripts/db-load-xml.ps1 -InfoBasePath x',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/form-add/scripts/../../db-update/scripts/db-update.ps1 -InfoBasePath x',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/cf-init/scripts/cf-init.ps1/../../../db-load-xml/scripts/db-load-xml.ps1',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/form-add/scripts/form-add.ps1 x; Remove-Item -Recurse projects',
                 'python scripts/safe_apply.py --task TASK-1 --db test']},
         '1c-analyst': {
             'allow': ['python scripts/scope_hash.py --spec specs/TASK-1/03_solution_spec.md',
-                      f'powershell.exe -NoProfile -File {s}/meta-info/scripts/meta-info.ps1 -ObjectPath x'],
+                      f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/meta-info/scripts/meta-info.ps1 -ObjectPath x'],
             'deny': common_negative + [
-                f'powershell.exe -NoProfile -File {s}/meta-info/scripts/meta-info.ps1 x; Remove-Item -Recurse projects',
-                f'powershell.exe -NoProfile -File {s}/meta-edit/scripts/meta-edit.ps1 -Path x',
+                'python scripts/scope_hash.py --spec specs/TASK-1/03_solution_spec.md; Write-Output "EXIT_CODE=$LASTEXITCODE"',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/meta-info/scripts/meta-info.ps1 x; Remove-Item -Recurse projects',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/meta-edit/scripts/meta-edit.ps1 -Path x',
                 'python scripts/safe_apply.py --task TASK-1 --db test']},
         '1c-reviewer': {
             'allow': ['python scripts/scope_hash.py --spec specs/TASK-1/03_solution_spec.md',
                       'python scripts/review_fingerprint.py --task TASK-1',
                       'python scripts/bsl-check.py projects/x/src/M.bsl'],
-            'deny': common_negative + ['python scripts/safe_apply.py --task TASK-1 --db test']},
+            'deny': common_negative + [
+                'python scripts/safe_apply.py --task TASK-1 --db test',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File {s}/form-validate/scripts/form-validate.ps1 -FormPath x']},
         '1c-do': {'allow': ['python scripts/build_summaries.py --project test'],
                   'deny': common_negative + ['python scripts/safe_apply.py --task TASK-1 --db test',
                                              'python scripts/safe_repository.py --reconcile r/receipt.json --reason "checked by agent"']},
@@ -160,7 +167,8 @@ class Rules:
             for pattern, action in load(agent).items():
                 if action == 'allow' and '/skills/' in pattern:
                     with self.subTest(agent=agent, pattern=pattern):
-                        self.assertRegex(pattern, r'/skills/[\w-]+/scripts/[\w.-]+\.ps1( \*)?$')
+                        self.assertRegex(pattern, r'^powershell\.exe -NoProfile -ExecutionPolicy Bypass -File '
+                                                  r'\.[\w-]+/skills/[\w-]+/scripts/[\w.-]+\.ps1( \*)?$')
 
 
 @unittest.skipUnless(SOURCE_ROOT and yaml, 'adapter templates are in the source repository')

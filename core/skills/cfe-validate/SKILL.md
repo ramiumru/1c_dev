@@ -24,6 +24,6 @@ allowed-tools:
 ## Команда
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/cfe-validate.ps1" -ExtensionPath "src"
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/cfe-validate.ps1" -ExtensionPath "src/Configuration.xml"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/cfe-validate.ps1 -ExtensionPath "src"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/cfe-validate.ps1 -ExtensionPath "src/Configuration.xml"
 ```

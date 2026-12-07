@@ -24,13 +24,22 @@ import re
 from pathlib import Path
 
 
+class AmbiguousScopeError(ValueError):
+    """The active specification contains multiple candidate sections."""
+
+
 def _extract_section(text: str, header: str) -> str:
-    """Извлечь содержимое секции по заголовку ## <header> до следующего ## или конца."""
+    """Refuse competing headings, then extract the canonical level-two section."""
+    candidate = rf"^ {{0,3}}(?:#{{1,6}}[ \t]+|##(?=[^# \t])){re.escape(header)}(?=$|[ \t(—–:\-\r])"
+    count = len(re.findall(candidate, text, flags=re.M))
+    if count > 1:
+        raise AmbiguousScopeError(
+            f"в 03_solution_spec.md несколько заголовков «{header}» ({count}). "
+            "Оставьте один сценарий, предыдущую спецификацию перенесите целиком в архивный файл."
+        )
     pattern = rf"^##\s*{re.escape(header)}\s*\r?\n(.*?)(?=^##\s|\Z)"
-    m = re.search(pattern, text, re.S | re.M)
-    if m:
-        return m.group(1)
-    return ""
+    match = re.search(pattern, text, re.S | re.M)
+    return match.group(1) if match else ""
 
 
 def _normalize(text: str) -> str:
@@ -49,7 +58,7 @@ def _normalize(text: str) -> str:
     return "\n".join(stripped)
 
 
-def compute_scope_hash(spec_text: str) -> str:
+def _compute_scope_hash(spec_text: str) -> str:
     """Вычислить SHA-256 от канонизированных секций «Границы изменения» + «Затрагиваемые файлы».
 
     Аргумент: полный текст 03_solution_spec.md.
@@ -68,6 +77,15 @@ def compute_scope_hash(spec_text: str) -> str:
 
     normalized = _normalize(boundaries) + "\n" + _normalize(affected)
     return hashlib.sha256(normalized.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def compute_scope_hash(spec_text: str) -> str:
+    """Return the canonical hash or an empty string on a missing or ambiguous scope."""
+    try:
+        return _compute_scope_hash(spec_text)
+    except AmbiguousScopeError:
+        # Guard and preflight already refuse when no canonical hash can be computed.
+        return ""
 
 
 def compute_scope_hash_from_file(spec_path: Path) -> str:
@@ -93,7 +111,6 @@ def validate_hash_format(value: str) -> bool:
 def main() -> int:
     """CLI: python scripts/scope_hash.py --spec <путь-к-спецификации>
 
-    Вызывает каноническую функцию compute_scope_hash_from_file.
     Выводит вычисленный хеш в stdout.
     Возвращает ненулевой код при отсутствующем файле или невозможности вычисления.
     """
@@ -117,7 +134,11 @@ def main() -> int:
         print(f"ERROR: файл не найден: {spec_path}", file=sys.stderr)
         return 1
 
-    h = compute_scope_hash_from_file(spec_path)
+    try:
+        h = _compute_scope_hash(spec_path.read_text(encoding="utf-8", errors="replace"))
+    except (AmbiguousScopeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     if not h:
         print("ERROR: не удалось вычислить scope_hash — отсутствуют секции "
               "«Границы изменения» и/или «Затрагиваемые файлы»", file=sys.stderr)
@@ -128,4 +149,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from harness_exit import run_cli
+
+    run_cli(main)

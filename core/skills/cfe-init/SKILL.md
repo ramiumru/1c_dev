@@ -44,7 +44,7 @@ allowed-tools:
 ## Команда
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/cfe-init.ps1" -Name "МоёРасширение"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/cfe-init.ps1 -Name "МоёРасширение"
 ```
 
 ## Примеры

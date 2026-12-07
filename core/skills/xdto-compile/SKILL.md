@@ -28,7 +28,7 @@ allowed-tools:
 | `Force` | нет | Перезаписать существующий пакет. Без него навык откажется затирать уже собранный пакет |
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/xdto-compile.ps1" -XsdPath "<схема.xsd>" -OutputDir "<каталог-исходников>"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/xdto-compile.ps1 -XsdPath "<схема.xsd>" -OutputDir "<каталог-исходников>"
 ```
 
 Примеры:

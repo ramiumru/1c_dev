@@ -29,7 +29,7 @@ allowed-tools:
 ## Команда
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/form-edit.ps1" -FormPath "<путь>" -JsonPath "<путь>"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/form-edit.ps1 -FormPath "<путь>" -JsonPath "<путь>"
 ```
 
 ## JSON формат

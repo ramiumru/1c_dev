@@ -23,5 +23,5 @@ allowed-tools:
 ## Команда
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/role-validate.ps1" -RightsPath "Roles/МояРоль"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/role-validate.ps1 -RightsPath "Roles/МояРоль"
 ```

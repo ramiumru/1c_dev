@@ -24,7 +24,7 @@ allowed-tools:
 3. Изменить созданный объект — `/meta-edit`; проверить — `/meta-validate`.
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/meta-compile.ps1" -JsonPath "<json>" -OutputDir "<ConfigDir>"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/meta-compile.ps1 -JsonPath "<json>" -OutputDir "<ConfigDir>"
 ```
 
 | Параметр | Описание |

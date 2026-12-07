@@ -24,6 +24,6 @@ allowed-tools:
 ## Команда
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/subsystem-validate.ps1" -SubsystemPath "Subsystems/Продажи"
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/subsystem-validate.ps1" -SubsystemPath "Subsystems/Продажи.xml"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/subsystem-validate.ps1 -SubsystemPath "Subsystems/Продажи"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/subsystem-validate.ps1 -SubsystemPath "Subsystems/Продажи.xml"
 ```

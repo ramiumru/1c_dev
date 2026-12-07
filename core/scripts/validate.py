@@ -110,6 +110,8 @@ REQUIRED_FILES_SOURCE = [
     "core/scripts/check-python.ps1",
     "core/scripts/safe_backup.py",
     "core/scripts/scope_hash.py",
+    "core/scripts/harness_exit.py",
+    "core/scripts/test_cli_contract.py",
     "core/scripts/plan_parser.py",
     "core/scripts/test_plan_parser.py",
     "core/scripts/test_confirmed_regressions.py",
@@ -188,6 +190,8 @@ REQUIRED_FILES_INSTALLED = [
     "scripts/check-python.ps1",
     "scripts/safe_backup.py",
     "scripts/scope_hash.py",
+    "scripts/harness_exit.py",
+    "scripts/test_cli_contract.py",
     "scripts/plan_parser.py",
     "scripts/test_plan_parser.py",
     "scripts/test_confirmed_regressions.py",
@@ -491,9 +495,9 @@ def check_kilo_permission_order(rep: Report) -> None:
             ("bash", "python scripts/applier_guard.py --help", "allow"),
             ("bash", "python scripts/bsl-check.py file.bsl", "allow"),
             ("bash", "python scripts/evil_script.py", "deny"),
-            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-dump-xml/scripts/db-dump-xml.ps1 -ConfigDir x", "allow"),
-            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-load-xml/scripts/db-load-xml.ps1", "deny"),
-            ("bash", "powershell.exe -NoProfile -File .kilo/skills/db-dump-xml/scripts/../../db-load-xml/scripts/db-load-xml.ps1", "deny"),
+            ("bash", "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/db-dump-xml/scripts/db-dump-xml.ps1 -ConfigDir x", "allow"),
+            ("bash", "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/db-load-xml/scripts/db-load-xml.ps1", "deny"),
+            ("bash", "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/db-dump-xml/scripts/../../db-load-xml/scripts/db-load-xml.ps1", "deny"),
             ("bash", "python scripts/safe_apply.py --task TASK-1 --db test --confirm-applied", "allow"),
             ("bash", "python scripts/safe_apply.py --task TASK-1 --db test --resolve-unknown-outcome x", "deny"),
             ("bash", "python scripts/safe_apply.py --task TASK-1 --db test --baseline confirmed", "deny"),
@@ -536,8 +540,8 @@ def check_kilo_permission_order(rep: Report) -> None:
         "1c-developer": [
             ("bash", "python scripts/bsl-check.py file.bsl", "allow"),
             ("bash", "python scripts/safe_apply.py --help", "deny"),
-            ("bash", "powershell.exe -NoProfile -File .kilo/skills/form-add/scripts/form-add.ps1 -FormName X", "allow"),
-            ("bash", "powershell.exe -NoProfile -File .kilo/skills/form-add/../db-load-xml/scripts/db-load-xml.ps1", "deny"),
+            ("bash", "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/form-add/scripts/form-add.ps1 -FormName X", "allow"),
+            ("bash", "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/form-add/../db-load-xml/scripts/db-load-xml.ps1", "deny"),
             ("edit", "projects/test/src/file.bsl", "allow"),
             ("edit", ".v8-project.json", "deny"),
         ],
@@ -897,6 +901,16 @@ def check_development_preflight(rep: Report) -> None:
         rep.ok("development-preflight: regression passed")
     else:
         rep.error(f"development-preflight: {r.stdout[-2000:]} {r.stderr[-2000:]}")
+
+
+def check_cli_contract(rep: Report) -> None:
+    scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
+    result = subprocess.run([sys.executable, str(scripts / "test_cli_contract.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    if result.returncode:
+        rep.error(f"cli-contract: {(result.stdout + result.stderr)[-2000:]}")
+    else:
+        rep.ok("cli-contract: final exit line and single-scenario scope hash")
 
 
 # Полный тест установки Codex: шесть тестов, четыре прогона установщика и вложенный
@@ -3903,6 +3917,7 @@ def main() -> int:
     check_mock_apply(rep)
     check_plan_parser(rep)
     check_development_preflight(rep)
+    check_cli_contract(rep)
     check_confirmed_regressions(rep)
     check_guard_hardening_regressions(rep)
     check_v8path_regressions(rep)

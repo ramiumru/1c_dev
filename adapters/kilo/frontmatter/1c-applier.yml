@@ -56,14 +56,14 @@ permission:
     "py -3 scripts/applier_guard.py *": allow
     "python scripts/bsl-check.py *": allow
     "py -3 scripts/bsl-check.py *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/db-dump-dt/scripts/db-dump-dt.ps1": allow
-    "powershell.exe -NoProfile -File .kilo/skills/db-dump-dt/scripts/db-dump-dt.ps1 *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/db-dump-cf/scripts/db-dump-cf.ps1": allow
-    "powershell.exe -NoProfile -File .kilo/skills/db-dump-cf/scripts/db-dump-cf.ps1 *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/db-dump-xml/scripts/db-dump-xml.ps1": allow
-    "powershell.exe -NoProfile -File .kilo/skills/db-dump-xml/scripts/db-dump-xml.ps1 *": allow
-    "powershell.exe -NoProfile -File .kilo/skills/db-run/scripts/db-run.ps1": allow
-    "powershell.exe -NoProfile -File .kilo/skills/db-run/scripts/db-run.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/db-dump-dt/scripts/db-dump-dt.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/db-dump-dt/scripts/db-dump-dt.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/db-dump-cf/scripts/db-dump-cf.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/db-dump-cf/scripts/db-dump-cf.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/db-dump-xml/scripts/db-dump-xml.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/db-dump-xml/scripts/db-dump-xml.ps1 *": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/db-run/scripts/db-run.ps1": allow
+    "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .kilo/skills/db-run/scripts/db-run.ps1 *": allow
     # operator-only steps (operator_confirm.py): never from an agent, also not via Task
     "python scripts/safe_apply.py *--resolve-unknown-outcome*": deny
     "py -3 scripts/safe_apply.py *--resolve-unknown-outcome*": deny

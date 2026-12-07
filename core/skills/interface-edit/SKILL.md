@@ -29,13 +29,13 @@ allowed-tools:
 ### Inline mode
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/interface-edit.ps1" -CIPath '<path>' -Operation hide -Value '<cmd>'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/interface-edit.ps1 -CIPath '<path>' -Operation hide -Value '<cmd>'
 ```
 
 ### JSON mode
 
 ```powershell
-powershell.exe -NoProfile -File "{{SKILL_DIR}}/scripts/interface-edit.ps1" -CIPath '<path>' -DefinitionFile '<json>'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{SKILL_DIR}}/scripts/interface-edit.ps1 -CIPath '<path>' -DefinitionFile '<json>'
 ```
 
 ## Операции
