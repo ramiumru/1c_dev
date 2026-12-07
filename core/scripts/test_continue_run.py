@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""--continue-run and the kept load (pilot TASK-123125847, fictional fixtures).
+"""--continue-run and the kept load (pilot TASK-100003, fictional fixtures).
 
 The load of a run ended with an unknown outcome (the shell stopped waiting: exit 124), the platform
 had finished. The run is continued: its load is confirmed on the main configuration (point dump ==
@@ -549,7 +549,7 @@ class ContinueRunTests(base.ConfirmAppliedTests):
         self.assert_platform_failure_refused('auth_out', 'Ошибка аутентификации')
         self.assertEqual(self.load_stage()['outcome'], 'unknown')
 
-    def test_continue_refused_in_the_installer_scenario_of_task_123125847(self):
+    def test_continue_refused_in_the_installer_scenario_of_task_100003(self):
         # dump-main: exit 0, /DumpResult 0, file dumped; /Out: "Authentication error!" and the
         # repository connection line; the skill's report: ok=false, completed=false
         self.pilot_shaped_run()

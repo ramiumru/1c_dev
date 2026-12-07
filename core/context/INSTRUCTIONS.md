@@ -38,15 +38,15 @@ SDD, индексы, логирование. **Проект-специфичны
 в отдельной папке `{{CONTEXT_DIR}}/projects/<проект>/` (все per-project данные вместе:
 `context.md`, `objects-index.md`, `analyst-scope.md`, `summaries/`, `requirements/`):
 
-- `finance` → `{{CONTEXT_DIR}}/projects/finance/context.md`;
-  источники: `finance` (основа) + `extfinance` (расширение, запланировано) — раздел «Источники» в `context.md`.
+- `erp` → `{{CONTEXT_DIR}}/projects/erp/context.md`;
+  источники: `erp` (основа) + `exterp` (расширение, запланировано) — раздел «Источники» в `context.md`.
 - `trade` → `{{CONTEXT_DIR}}/projects/trade/context.md` (Управление торговлей 10.3).
 - `collector` → `{{CONTEXT_DIR}}/projects/collector/context.md` (Коллекционер, самописная на БСП).
 
 Проект = 1..N **источников** (основа + расширения). Список источников — раздел «Источники» в
 `context.md`; скрипт `build_summaries.py` строит маппинг source→project из этого раздела
 (fallback 1:1, пока расширений нет). Per-project данные расширения пишутся в папку проекта
-(напр. объекты `extfinance` → `projects/finance/`).
+(напр. объекты `exterp` → `projects/erp/`).
 
 Агенты читают per-project папку по полю «Проект» из Task-брифа (`1c-do` определяет проект
 на шаге 1.5 и передаёт в брифе проект + список «Источники»). Если `context.md` нет — агент
@@ -132,7 +132,7 @@ analysis/artifact; development/apply активируются при появл�
 ## Источник истины
 
 Корень исходников: `projects/<проект>/src/**` — по одному подкаталогу `projects/<имя>/src`
-на конфигурацию/расширение (напр. `projects/finance/src`, `projects/extfinance/src`).
+на конфигурацию/расширение (напр. `projects/erp/src`, `projects/exterp/src`).
 Агенты работают со всеми подкаталогами `projects/<источник>/src/**`.
 
 **Локальные исходники** (`projects/<источник>/src/**`) — source of truth для `edit` и
@@ -227,7 +227,7 @@ Python как fallback. Корпоративные ограничения сре
 │   │   ├── requirements-README.md         — мета-документация по требованиям
 │   │   └── requirements/                  — (опц.) общие требования
 │   ├── projects/                          — per-project данные (одна папка на проект)
-│   │   ├── finance/
+│   │   ├── erp/
 │   │   │   ├── context.md                 — per-project контекст (домен, Источники, модули)
 │   │   │   ├── objects-index.md           — индекс объектов проекта (все источники)
 │   │   │   ├── analyst-scope.md           — справочный список часто используемых объектов
@@ -249,13 +249,13 @@ Python как fallback. Корпоративные ограничения сре
 │   └── <TASK-ID>/
 │       └── review.md                      — заключение 1c-reviewer (verdict + findings); 1c-do сохраняет дословно
 ├── projects/                              — исходники конфигураций/расширений
-│   ├── finance/                            — основная конфигурация (контекст: {{CONTEXT_DIR}}/projects/finance/context.md)
+│   ├── erp/                            — основная конфигурация (контекст: {{CONTEXT_DIR}}/projects/erp/context.md)
 │   │   └── src/
 │   │       ├── Catalogs/
 │   │       ├── Documents/
 │   │       ├── CommonModules/
 │   │       └── ...
-│   ├── extfinance/                         — расширение проекта finance (источник; отдельная папка src)
+│   ├── exterp/                         — расширение проекта erp (источник; отдельная папка src)
 │   │   └── src/
 │   └── <источник>/                         — иной источник / проект
 │       └── src/

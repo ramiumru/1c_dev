@@ -3,7 +3,7 @@
 """Equivalence of a dumped XML file with the reviewed snapshot, narrowed to the formatting the
 platform is known to change on re-serialisation.
 
-Case TASK-123125847 (Form.xml): 17 extra tabs in inter-element indentation and 3 LF -> CRLF,
+Case TASK-100003 (Form.xml): 17 extra tabs in inter-element indentation and 3 LF -> CRLF,
 everything else identical. Byte hashes of the reviewed sources and of the snapshot are NOT
 affected: this only compares a dump with the snapshot bytes.
 

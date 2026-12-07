@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Detached UpdateDBCfg (pilot 123125840, fictional fixtures).
+"""Detached UpdateDBCfg (pilot 100002, fictional fixtures).
 
 The agent shell ends after the update started; the platform finishes later. The outcome must
 reach the journal of the same run, without a second launch, and only a confirmed update may lead

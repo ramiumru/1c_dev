@@ -21,7 +21,7 @@ commit, push, pull, clean, stash, config и любые неизвестные su
 Примеры:
   python scripts/git_readonly.py --repo C:/proj status --short
   python scripts/git_readonly.py --repo C:/proj fetch origin dev prod
-  python scripts/git_readonly.py --repo C:/proj log origin/dev --oneline --grep=123125756
+  python scripts/git_readonly.py --repo C:/proj log origin/dev --oneline --grep=100001
   python scripts/git_readonly.py --repo C:/proj show --stat abc1234
   python scripts/git_readonly.py --repo C:/proj diff origin/prod origin/dev -- src/x.bsl
   python scripts/git_readonly.py --repo C:/proj merge-base --is-ancestor abc1234 origin/prod

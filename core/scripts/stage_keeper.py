@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Detached keeper of one platform stage (internal: started only by safe_apply, never by agents).
 
-Pilot TASK-123125847 (Windows): the platform finished (/DumpResult 0) but safe_apply waited on the
+Pilot TASK-100003 (Windows): the platform finished (/DumpResult 0) but safe_apply waited on the
 stdout/stderr pipes that a lingering descendant had inherited, hit the stage limit (exit 124) and
 never read the "platform-finished" signal the PowerShell had written. The keeper:
 - runs the PowerShell skill and waits for the PowerShell process itself; its stdout/stderr are read

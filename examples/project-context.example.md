@@ -6,7 +6,7 @@
 > MCP aliases (`metadata`, `code`, `platform_help`, `v8std`). MCP endpoint/credentials регистрируются
 > локально в конфигурации инструмента (`kilo.json`/`opencode.json`); project-specific `project_id`
 > и repository mapping задаются в локальном gitignored profile.
-> Корпоративный профиль (напр. Finance) живёт только в локальной/корпоративной среде
+> Корпоративный профиль (напр. ERP) живёт только в локальной/корпоративной среде
 > (gitignored `projects/`, overlay/, `.dev.env`), никогда в публичном репозитории.
 
 ## Домен
@@ -15,20 +15,20 @@
 
 ## Источники
 
-- `finance` — основная конфигурация;
-- `extfinance` — расширение (если есть).
+- `erp` — основная конфигурация;
+- `exterp` — расширение (если есть).
 
 Исходники: `projects/<источник>/src/**` для каждого источника из списка.
 
 ## Sources (maшиночитаемый блок)
 
 ```yaml
-project: finance
+project: erp
 
 sources:
   local:
     enabled: true
-    path: projects/finance/src
+    path: projects/erp/src
 
   metadata:
     type: mcp
@@ -41,8 +41,8 @@ sources:
     enabled: false
     server: code                         # логическое имя MCP-сервера
     repositories:
-      - finance
-      - extfinance
+      - erp
+      - exterp
 
   platform_help:
     type: mcp

@@ -13,13 +13,13 @@
 
 Режимы:
 1. Без LLM:
-   python scripts/build_summaries.py --project finance
+   python scripts/build_summaries.py --project erp
 
 2. Через LiteLLM/OpenAI-compatible API:
    export LITELLM_API_BASE="http://localhost:4000/v1"
    export LITELLM_API_KEY="..."
    export LITELLM_MODEL="claude-3-5-haiku"
-   python scripts/build_summaries.py --project finance --use-llm
+   python scripts/build_summaries.py --project erp --use-llm
 
 Важно:
 - скрипт не изменяет projects/**;
@@ -89,7 +89,7 @@ PROJECTS_CONTEXT_DIR = _detect_context_dir(ROOT)
 #   .kilo/context/projects/<project>/objects-index.md — индекс объектов проекта
 #   .kilo/context/projects/<project>/summaries/       — summaries (+ .cache.json)
 #   .kilo/context/projects/<project>/requirements/    — per-project требования
-#   .kilo/context/projects/<project>/analyst-scope.md — финанс-специфичный справочник (для finance)
+#   .kilo/context/projects/<project>/analyst-scope.md — финанс-специфичный справочник (для erp)
 # Проект = 1..N источников (основа + расширения). Маппинг source→project — из раздела
 # «Источники» в context.md (см. build_source_to_project_map). Пока расширений нет — 1:1.
 # Пути вывода summaries/кэша/индекса вычисляются из PROJECTS_CONTEXT_DIR (аргумент --out удалён).
