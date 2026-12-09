@@ -894,7 +894,10 @@ class PowerShellRepositoryTests(unittest.TestCase):
             compile_ps.write_text('param($Source,$Output)\n$ErrorActionPreference="Stop"\nAdd-Type -TypeDefinition ([IO.File]::ReadAllText($Source)) -ReferencedAssemblies System.dll,System.Xml.dll -OutputAssembly $Output -OutputType ConsoleApplication\n', encoding='utf-8-sig')
             compile_env = dict(os.environ)
             compile_env.pop('PSModulePath', None)
-            result = subprocess.run([compiler, '-NoProfile', '-File', str(compile_ps), str(cs), str(self.fake)], env=compile_env, capture_output=True, text=True, encoding='utf-8', timeout=60)
+            result = subprocess.run(
+                [compiler, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(compile_ps), str(cs), str(self.fake)],
+                env=compile_env, capture_output=True, encoding='utf-8', errors='replace', timeout=60,
+            )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
             code = '#!' + sys.executable + '\n' + PYTHON_FAKE
