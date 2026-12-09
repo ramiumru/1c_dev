@@ -2761,8 +2761,9 @@ def check_do_recursive_paths(rep: Report) -> None:
 
     Для specs и собственных логов 1c-do должны поддерживаться как relative, так и recursive
     paths (аналогично review): specs/**, **/specs/**, <logs>/**, **/<logs>/** — в картах
-    read/glob/grep/list/edit. Сохраняется last-match-wins: "*": deny ПЕРЕД narrow allow
-    в edit. Прав на projects/** у 1c-do быть не должно.
+    read/glob/grep/list/edit. В Kilo общий deny идёт первым в edit. В OpenWork
+    общий deny несовместим с путевыми allow в edit/read. Паттерны для projects/**
+    у 1c-do отсутствуют.
     """
     if not IS_SOURCE_REPO:
         return
@@ -2786,12 +2787,24 @@ def check_do_recursive_paths(rep: Report) -> None:
                 rep.error(f"do-recursive-paths: {tool}/1c-do.yml блок {block}: отсутствуют {sorted(missing)}")
             else:
                 rep.ok(f"do-recursive-paths: {tool}/1c-do.yml блок {block}: recursive paths присутствуют")
-        # last-match-wins: "*": deny первым в edit
-        edit_rules = blocks.get("edit", [])
-        if edit_rules and edit_rules[0] == ("*", "deny"):
-            rep.ok(f"do-recursive-paths: {tool}/1c-do.yml edit: \"*\": deny перед narrow allow")
+        if tool == "kilo":
+            edit_rules = blocks.get("edit", [])
+            if edit_rules and edit_rules[0] == ("*", "deny"):
+                rep.ok(f"do-recursive-paths: {tool}/1c-do.yml edit: \"*\": deny перед narrow allow")
+            else:
+                rep.error(f"do-recursive-paths: {tool}/1c-do.yml edit: \"*\": deny должен идти первым")
         else:
-            rep.error(f"do-recursive-paths: {tool}/1c-do.yml edit: \"*\": deny должен идти первым")
+            conflicting_blocks = []
+            for block in ("edit", "read"):
+                rules = blocks.get(block, [])
+                if ("*", "deny") in rules and any(
+                    pattern != "*" and action == "allow" for pattern, action in rules
+                ):
+                    conflicting_blocks.append(block)
+            if conflicting_blocks:
+                rep.error(f"do-recursive-paths: {tool}/1c-do.yml: общий deny и путевые allow в {conflicting_blocks}")
+            else:
+                rep.ok(f"do-recursive-paths: {tool}/1c-do.yml edit/read без конфликта deny и allow")
         # 1c-do не имеет прав на projects/**
         if '"projects/' in text:
             rep.error(f"do-recursive-paths: {tool}/1c-do.yml содержит паттерн \"projects/...\" (не должно быть)")

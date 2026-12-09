@@ -39,7 +39,10 @@ class ReviewContractTests(unittest.TestCase):
                 self.assertEqual(actions[-1], 'deny', (tool, name))
             self.assertEqual(permission['bash']['python scripts/git_readonly.py *'], 'allow')
             self.assertEqual(permission['bash']['py -3 scripts/git_readonly.py *'], 'allow')
-            self.assertEqual(permission['read']['projects/**'], 'allow')
+            if tool == 'openworks':
+                self.assertEqual(permission['read'], 'allow')
+            else:
+                self.assertEqual(permission['read']['projects/**'], 'allow')
             self.assertEqual(permission['task'], 'deny')
         claude = (ROOT / 'adapters/claude/frontmatter/1c-git-reviewer.yml').read_text(encoding='utf-8-sig')
         self.assertIn('tools: Read, Glob, Grep, Bash', claude)

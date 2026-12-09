@@ -21,7 +21,6 @@ permission:
     ".opencode/context/common/**": allow
     ".opencode/logs/1c-tools/**": allow
   edit:
-    "*": deny
     ".opencode/logs/1c-tools/**": allow
   bash:
     "*": deny
