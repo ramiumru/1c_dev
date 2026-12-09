@@ -122,14 +122,15 @@ class FrontmatterTests(unittest.TestCase):
         folder = ROOT / 'adapters/openworks/frontmatter'
         for path in sorted(folder.glob('*.yml')):
             permission = source_metadata(path)['permission']
-            for section in ('edit', 'read'):
+            for section in ('edit', 'read', 'grep'):
                 with self.subTest(agent=path.stem, section=section):
                     rules = permission.get(section)
                     if isinstance(rules, dict) and any(
                         pattern != '*' and action == 'allow' for pattern, action in rules.items()
                     ):
-                        self.assertNotEqual(permission.get('*'), 'deny', 'top-level catch-all deny')
                         self.assertNotEqual(rules.get('*'), 'deny', 'section catch-all deny')
+                        if section in ('edit', 'read'):
+                            self.assertNotEqual(permission.get('*'), 'deny', 'top-level catch-all deny')
 
     def test_openwork_read_only_roles_use_scalar_file_permissions(self):
         folder = ROOT / 'adapters/openworks/frontmatter'
@@ -141,6 +142,10 @@ class FrontmatterTests(unittest.TestCase):
                 self.assertEqual(permission['edit'], 'deny')
                 self.assertLess(list(permission).index('*'), list(permission).index('read'))
                 self.assertLess(list(permission).index('*'), list(permission).index('edit'))
+
+    def test_openwork_repository_allows_grep_patterns(self):
+        path = ROOT / 'adapters/openworks/frontmatter/1c-repository.yml'
+        self.assertEqual(source_metadata(path)['permission']['grep'], 'allow')
 
     def test_real_installs_all_agents(self):
         pwsh = shutil.which('pwsh') or shutil.which('powershell')

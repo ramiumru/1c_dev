@@ -16,19 +16,7 @@ permission:
     "pilot-control/**": allow
     "scripts/**": allow
     ".opencode/skills/1c-repository-manage/**": allow
-  grep:
-    "*": deny
-    "INSTRUCTIONS.md": allow
-    "AGENTS.md": allow
-    ".v8-project.json": allow
-    ".opencode/agents/1c-repository.md": allow
-    ".opencode/context/rules/repository-workflow.md": allow
-    ".opencode/context/projects/**": allow
-    "projects/**": allow
-    "specs/**": allow
-    "pilot-control/**": allow
-    "scripts/**": allow
-    ".opencode/skills/1c-repository-manage/**": allow
+  grep: allow
   list:
     "*": deny
     "INSTRUCTIONS.md": allow
