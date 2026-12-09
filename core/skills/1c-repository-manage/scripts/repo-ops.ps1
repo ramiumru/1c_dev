@@ -429,6 +429,8 @@ function Read-RepoLog {
         if ($line -match '^-+\s*Начало операции с хранилищем') { $r.HasOperationBlock = $true; $inMissing = $false; continue }
         if ($line -match '^-+\s*Операция с хранилищем') { $inMissing = $false; continue }
         if ($line -match '^Объекты, отсутствующие в обеих конфигурациях') { $inMissing = $true; continue }
+        # Commit completion is a recognized summary, with no per-object acknowledgement.
+        if ($line -match '^Помещение изменений объектов в хранилище успешно завершено\.?$') { continue }
         if ($inMissing) { $r.Missing += $line; continue }
         if ($line -match 'Загруженный список объектов пуст') { $r.EmptyList = $true }
         elseif ($line -match '^Объект захвачен для редактирования другим пользователем:\s*(.+?)\s*\((.+?)\)\s*$') {

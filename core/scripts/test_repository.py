@@ -1163,6 +1163,28 @@ class PowerShellRepositoryTests(unittest.TestCase):
             self.assertEqual(args[args.index('/ConfigurationRepositoryF') + 1], address)
             self.assertEqual(args[args.index('-SecondVersion') + 1], '7')
 
+    def test_real_ps_commit_summary_is_not_an_object_acknowledgement(self):
+        cases = (
+            ('commit_summary', 0, 'succeeded', self.objects),
+            ('commit_summary_only', 1, 'unverified', []),
+        )
+        for mode, exit_code, state, committed in cases:
+            with self.subTest(mode=mode):
+                self.tearDown_receipts()
+                self.receipt()
+                with patch.dict(os.environ, {'REPO_FAKE_MODE': mode}):
+                    self.assertEqual(runner.execute(
+                        self.root, 'test', 'diff', self.objects, self.task, version=7,
+                    ), 0)
+                    self.assertEqual(runner.execute(
+                        self.root, 'test', 'commit', self.objects, self.task,
+                        summary='fixture', intent='publish', existing_change=True, operator=OPERATOR,
+                    ), exit_code)
+                latest = self._latest()
+                self.assertEqual(latest['state'], state)
+                self.assertEqual(latest['result']['committed'], committed)
+                self.assertEqual(latest['result']['unrecognized_count'], 0)
+
     def test_real_ps_silent_commit_is_not_claimed_as_success(self):
         self.receipt()
         with patch.dict(os.environ, {'REPO_FAKE_MODE': 'silent'}):
@@ -1203,8 +1225,11 @@ if '/ConfigurationRepositoryLock' in args and mode in LOCK_MODES:
 elif '/ConfigurationRepositoryLock' in args:
     for i,n in enumerate(names):
         log.append(('Объект захвачен для редактирования другим пользователем: '+n+' (OtherUser)') if mode == 'partial' and i else 'Объект захвачен для редактирования: '+n)
-if '/ConfigurationRepositoryCommit' in args and mode != 'silent':
-    log += [('Объект не был изменен: ' if mode == 'nochanges' else 'Объект помещен в хранилище: ')+n for n in names]
+if '/ConfigurationRepositoryCommit' in args:
+    if mode not in ('silent', 'commit_summary_only'):
+        log += [('Объект не был изменен: ' if mode == 'nochanges' else 'Объект помещен в хранилище: ')+n for n in names]
+    if mode in ('commit_summary', 'commit_summary_only'):
+        log.append('Помещение изменений объектов в хранилище успешно завершено')
 if '/ConfigurationRepositoryUnLock' in args:
     log += ['Захват объекта отменен: '+n for n in names]
 if os.environ.get('REPO_FAKE_SECRET'):
@@ -1239,7 +1264,12 @@ class Fake {
   else if(isLock&&mode=="contradict"){lines.Clear();foreach(string n in names)lines.Add("Объект захвачен для редактирования: "+n);if(names.Count>0)lines.Add("Объект не захвачен для редактирования: "+names[0]);}
   else if(isLock&&mode=="refresh_notlocked"){lines.Clear();foreach(string n in names)lines.Add("Объект не захвачен для редактирования: "+n);lines.Add(done);}
   else if(isLock)for(int i=0;i<names.Count;i++)lines.Add(mode=="partial"&&i>0?"Объект захвачен для редактирования другим пользователем: "+names[i]+" (OtherUser)":"Объект захвачен для редактирования: "+names[i]);
-  if(Array.IndexOf(a,"/ConfigurationRepositoryCommit")>=0&&mode!="silent")foreach(string n in names)lines.Add((mode=="nochanges"?"Объект не был изменен: ":"Объект помещен в хранилище: ")+n);
+  if(Array.IndexOf(a,"/ConfigurationRepositoryCommit")>=0) {
+   if(mode!="silent"&&mode!="commit_summary_only")
+    foreach(string n in names)lines.Add((mode=="nochanges"?"Объект не был изменен: ":"Объект помещен в хранилище: ")+n);
+   if(mode=="commit_summary"||mode=="commit_summary_only")
+    lines.Add("Помещение изменений объектов в хранилище успешно завершено");
+  }
   if(Array.IndexOf(a,"/ConfigurationRepositoryUnLock")>=0)foreach(string n in names)lines.Add("Захват объекта отменен: "+n);
   string secret=Environment.GetEnvironmentVariable("REPO_FAKE_SECRET");if(secret!=null)lines.Add("diagnostic "+secret);
   if(V(a,"/Out")!=null)File.WriteAllText(V(a,"/Out"),String.Join("\n",lines),new UTF8Encoding(true));
