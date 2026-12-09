@@ -44,7 +44,6 @@ permission:
     "pilot-control/**": allow
     ".opencode/logs/1c-applier/**": allow
   edit:
-    "*": deny
     ".opencode/logs/1c-applier/**": allow
   bash:
     "*": deny

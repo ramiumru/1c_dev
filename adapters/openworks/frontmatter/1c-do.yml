@@ -50,7 +50,6 @@ permission:
     ".opencode/logs/1c-do/**": allow
     "**/.opencode/logs/1c-do/**": allow
   edit:
-    "*": deny
     "specs/**": allow
     "**/specs/**": allow
     "pilot-control/**/review.md": allow

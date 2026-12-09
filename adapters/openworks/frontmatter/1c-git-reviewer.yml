@@ -2,16 +2,7 @@
 mode: all
 permission:
   "*": deny
-  read:
-    "INSTRUCTIONS.md": allow
-    "AGENTS.md": allow
-    ".opencode/agents/1c-git-reviewer.md": allow
-    ".opencode/context/projects/**": allow
-    ".opencode/context/common/**": allow
-    ".opencode/context/standards/**": allow
-    ".opencode/context/rules/**": allow
-    "projects/**": allow
-    ".opencode/logs/**": allow
+  read: allow
   glob:
     "INSTRUCTIONS.md": allow
     "AGENTS.md": allow
@@ -42,9 +33,7 @@ permission:
     ".opencode/context/rules/**": allow
     "projects/**": allow
     ".opencode/logs/**": allow
-  edit:
-    "*": deny
-    ".opencode/logs/1c-git-reviewer/**": allow
+  edit: deny
   bash:
     "*": deny
     "python scripts/git_readonly.py *": allow
