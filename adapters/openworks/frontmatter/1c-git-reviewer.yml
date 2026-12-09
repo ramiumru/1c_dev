@@ -13,16 +13,7 @@ permission:
     ".opencode/context/rules/**": allow
     "projects/**": allow
     ".opencode/logs/**": allow
-  grep:
-    "INSTRUCTIONS.md": allow
-    "AGENTS.md": allow
-    ".opencode/agents/1c-git-reviewer.md": allow
-    ".opencode/context/projects/**": allow
-    ".opencode/context/common/**": allow
-    ".opencode/context/standards/**": allow
-    ".opencode/context/rules/**": allow
-    "projects/**": allow
-    ".opencode/logs/**": allow
+  grep: allow
   list:
     "INSTRUCTIONS.md": allow
     "AGENTS.md": allow
