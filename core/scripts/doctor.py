@@ -489,6 +489,11 @@ def doctor(root: Path, d: Doc, no_network: bool = False) -> None:
     if apply_ready:
         d.ok("Apply-ready: YES (.v8-project.json: допустимый environment + зарегистрированная база; "
              "прочие safety requirements проверяет applier_guard.py при apply)")
+    elif db_ready:
+        if not source_present:
+            d.warn("Apply-ready: NO — локальный project source (projects/<источник>/src/) не найден")
+        else:
+            d.warn("Apply-ready: NO — Development-ready: NO (см. раздел диагностики выше)")
     else:
         d.warn("Apply-ready: NO — нет .v8-project.json с допустимым environment и зарегистрированной базой: "
                "apply заблокирован (analysis/development не затронуты)")

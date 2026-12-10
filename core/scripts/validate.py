@@ -3067,6 +3067,26 @@ def check_capability_model(rep: Report) -> None:
         else:
             rep.error(f"capability-model: doctor не выводит «{marker}» ({label})")
 
+    # A configured database still needs a source checkout before apply.
+    import doctor as doctor_module
+
+    with tempfile.TemporaryDirectory(prefix="doctor_db_without_source_") as td:
+        root = Path(td)
+        (root / ".v8-project.json").write_text(
+            json.dumps({"databases": [{"id": "test", "environment": "test"}]}), encoding="utf-8",
+        )
+        diagnostic = doctor_module.Doc()
+        doctor_module.doctor(root, diagnostic, no_network=True)
+    apply_lines = [line for line in diagnostic.lines if "Apply-ready:" in line]
+    if (any("Database: CONFIGURED" in line for line in diagnostic.lines)
+            and len(apply_lines) == 1
+            and "Apply-ready: NO" in apply_lines[0]
+            and "project source" in apply_lines[0]
+            and ".v8-project.json" not in apply_lines[0]):
+        rep.ok("capability-model: doctor указывает на отсутствие исходников при настроенной БД")
+    else:
+        rep.error(f"capability-model: doctor неверно объяснил отказ при настроенной БД: {apply_lines}")
+
 
 def check_baseline_policy(rep: Report) -> None:
     """Regression (repository source of truth / DB baseline policy).
