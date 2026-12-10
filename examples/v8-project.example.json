@@ -1,7 +1,7 @@
 {
   "_comment": "Безопасный пример реестра информационных баз 1С. Все данные вымышленные. НЕ коммитить — создайте свой .v8-project.json из этого примера. Логин и пароль НИКОГДА не хранятся в файле — только имена переменных окружения (username_env / password_env), из которых 1c-applier и db-* скиллы читают секреты во время выполнения. Поле environment обязательно PER-DB (local | test | staging | production): отсутствие/пустое/неизвестное/production значение блокирует изменяющие операции (см. 1c-applier, applier_guard.py). Глобальный environment (на верхнем уровне) — только fallback для файловых баз; серверные базы требуют per-db environment + allow_apply: true.",
   "environment": "local",
-  "v8path": "C:\\Program Files\\1cv8\\8.3.27.0000\\bin",
+  "v8path": "C:\\Program Files\\1cv8\\8.3.27.0000\\bin\\1cv8.exe",
   "databases": [
     {
       "id": "local-demo",
@@ -9,7 +9,6 @@
       "type": "file",
       "path": ".\\example-base",
       "environment": "local",
-      "username": "local-user",
       "password_mode": "none",
       "backup_mode": "external",
       "aliases": [
