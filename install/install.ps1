@@ -479,16 +479,26 @@ if (Test-Path $devEnvPath) {
             if ($xmlContent -match 'CompatibilityMode\s*>\s*([\d.]+)') { $detectedVersion = $matches[1] }
         }
         if ($detectedVersion) { $envContent = $envContent -replace 'PLATFORM_VERSION=8.3.27', "PLATFORM_VERSION=$detectedVersion" }
+        $requestedVersion = if ($envContent -match '(?m)^PLATFORM_VERSION=([^\r\n]*)') { $Matches[1].Trim() } else { '' }
         $detectedPath = ""
-        foreach ($baseDir in @("C:\Program Files\1cv8", "C:\Program Files (x86)\1cv8")) {
-            if (Test-Path $baseDir) {
-                $candidates = Get-ChildItem $baseDir -Directory | Sort-Object Name -Descending
-                foreach ($cand in $candidates) {
-                    $exePath = Join-Path $cand.FullName "bin\1cv8.exe"
-                    if (Test-Path $exePath) { $detectedPath = $exePath; break }
+        $bestVersion = $null
+        $platformRoots = @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) |
+            Where-Object { $_ } | Select-Object -Unique
+        foreach ($programFiles in $platformRoots) {
+            $baseDir = Join-Path $programFiles "1cv8"
+            if (-not (Test-Path -LiteralPath $baseDir -PathType Container)) { continue }
+            foreach ($candidate in (Get-ChildItem -LiteralPath $baseDir -Directory)) {
+                if ($requestedVersion -and $candidate.Name -ne $requestedVersion -and
+                    -not $candidate.Name.StartsWith("$requestedVersion.")) { continue }
+                $version = $null
+                if (-not [version]::TryParse($candidate.Name, [ref]$version)) { continue }
+                if ($null -ne $bestVersion -and $version -le $bestVersion) { continue }
+                $exePath = Join-Path $candidate.FullName "bin/1cv8.exe"
+                if (Test-Path -LiteralPath $exePath -PathType Leaf) {
+                    $detectedPath = $exePath
+                    $bestVersion = $version
                 }
             }
-            if ($detectedPath) { break }
         }
         if ($detectedPath) { $envContent = $envContent -replace 'PLATFORM_PATH=', "PLATFORM_PATH=$detectedPath" }
         $detectedPrefix = ""
