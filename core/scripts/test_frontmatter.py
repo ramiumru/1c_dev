@@ -153,6 +153,42 @@ class FrontmatterTests(unittest.TestCase):
                 with self.subTest(agent=path.stem):
                     self.assertIn(permission.get('grep'), ('allow', 'ask', 'deny'))
 
+    def test_installer_selects_latest_build_of_requested_platform_version(self):
+        pwsh = shutil.which('pwsh') or shutil.which('powershell')
+        self.assertIsNotNone(pwsh, 'PowerShell required')
+        with tempfile.TemporaryDirectory(prefix='install_platform_') as td:
+            root = Path(td).resolve()
+            program_files = root / 'Program Files'
+            program_files_x86 = root / 'Program Files (x86)'
+            for location, version in (
+                (program_files, '8.5.1.1'),
+                (program_files, '8.3.270.1'),
+                (program_files, '8.3.27.9'),
+                (program_files_x86, '8.3.27.10'),
+            ):
+                exe = location / '1cv8' / version / 'bin/1cv8.exe'
+                exe.parent.mkdir(parents=True)
+                exe.touch()
+            expected = program_files_x86 / '1cv8/8.3.27.10/bin/1cv8.exe'
+            env = {**os.environ, 'ProgramFiles': str(program_files),
+                   'ProgramW6432': str(program_files), 'ProgramFiles(x86)': str(program_files_x86)}
+            for requested, platform in (('8.3.27', str(expected)), ('8.3.28', '')):
+                with self.subTest(requested=requested):
+                    target = root / requested
+                    if requested != '8.3.27':
+                        config = target / 'projects/example/src/Configuration.xml'
+                        config.parent.mkdir(parents=True)
+                        config.write_text(f'<CompatibilityMode>{requested}</CompatibilityMode>', encoding='utf-8')
+                    result = subprocess.run(
+                        [pwsh, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                         str(ROOT / 'install/install.ps1'), '-Tool', 'openworks', '-Target', str(target)],
+                        cwd=ROOT, env=env, capture_output=True, text=True, encoding='utf-8', timeout=180,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    settings = (target / '.dev.env').read_text(encoding='utf-8-sig').splitlines()
+                    self.assertIn(f'PLATFORM_VERSION={requested}', settings)
+                    self.assertIn(f'PLATFORM_PATH={platform}', settings)
+
     def test_real_installs_all_agents(self):
         pwsh = shutil.which('pwsh') or shutil.which('powershell')
         self.assertIsNotNone(pwsh, 'PowerShell required; installed-file tests must not silently skip')
