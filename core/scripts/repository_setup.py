@@ -185,6 +185,8 @@ def plan(root, db_id, updates):
     repo.setdefault('allow_write', False)
     repo.setdefault('binding_confirmed', False)
     repo.setdefault('password_mode', 'env')
+    if WINDOWS:
+        repo.setdefault('credential_source', 'windows-user-env')
     if updates.get('comment_policy_file'):
         repo['comment_policy_required'] = True
     policy_hash = validate(root, candidate, db)
