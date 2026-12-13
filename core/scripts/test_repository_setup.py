@@ -42,6 +42,36 @@ class SetupTests(unittest.TestCase):
         self.assertFalse(report['changes']['repository.allow_write'])
         self.assertFalse(report['changes']['repository.binding_confirmed'])
 
+    def test_credential_source_default_by_platform(self):
+        for windows in (True, False):
+            with self.subTest(windows=windows), mock.patch.object(setup, 'WINDOWS', windows):
+                self.write()
+                before = self.path.read_bytes()
+                report = setup.plan(self.root, 'test', self.updates)[3]
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertEqual(setup.save(self.root, 'test', self.updates, report['approval_token'])['status'],
+                                 'saved')
+                saved_repo = setup.read_json(self.path)['databases'][0]['repository']
+                if windows:
+                    self.assertEqual(report['changes']['repository.credential_source'], 'windows-user-env')
+                    self.assertEqual(saved_repo['credential_source'], 'windows-user-env')
+                else:
+                    self.assertNotIn('repository.credential_source', report['changes'])
+                    self.assertNotIn('credential_source', saved_repo)
+                    self.assertEqual(setup.check(self.root, 'test')['credential_source'], 'process-env')
+
+    def test_windows_default_respects_saved_and_explicit_credential_sources(self):
+        for saved, requested in (('process-env', None), ('windows-user-env', None), (None, 'process-env')):
+            with self.subTest(saved=saved, requested=requested), mock.patch.object(setup, 'WINDOWS', True):
+                repo = {'credential_source': saved} if saved else {}
+                self.config['databases'][0]['repository'] = repo
+                self.write()
+                updates = dict(self.updates, credential_source=requested) if requested else self.updates
+                report = setup.plan(self.root, 'test', updates)[3]
+                self.assertEqual(report['target']['repository']['credential_source'], requested or saved)
+                if saved:
+                    self.assertNotIn('repository.credential_source', report['changes'])
+
     def test_save_preserves_other_profiles_fields_and_backup_bytes(self):
         original = self.path.read_bytes()
         report = setup.plan(self.root, 'test', self.updates)[3]
@@ -188,8 +218,9 @@ class SetupTests(unittest.TestCase):
             setup.check(self.root, 'test')
 
     def test_check_never_echoes_credential_values(self):
-        token = setup.plan(self.root, 'test', self.updates)[3]['approval_token']
-        setup.save(self.root, 'test', self.updates, token)
+        updates = dict(self.updates, credential_source='process-env')
+        token = setup.plan(self.root, 'test', updates)[3]['approval_token']
+        setup.save(self.root, 'test', updates, token)
         with mock.patch.dict(os.environ, {'TEST_REPO_USER': 'private-login', 'TEST_REPO_PASSWORD': 'private-password'}):
             result = setup.check(self.root, 'test')
         self.assertTrue(all(result['credential_presence'].values()))
@@ -207,7 +238,11 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return json.loads(result.stdout)
         plan = run('plan')
+        expected_source = 'windows-user-env' if os.name == 'nt' else None
+        self.assertEqual(plan['target']['repository'].get('credential_source'), expected_source)
         self.assertEqual(run('save', ['--approve', plan['approval_token']])['status'], 'saved')
+        saved_repo = setup.read_json(self.path)['databases'][0]['repository']
+        self.assertEqual(saved_repo.get('credential_source'), expected_source)
         self.assertEqual(run('plan')['changes'], {})
 
     def configure_gui(self):
@@ -258,8 +293,9 @@ class SetupTests(unittest.TestCase):
         self.assertFalse(status['connection_checked'])
 
     def test_gui_requires_approved_user_source_and_request_id_is_scoped(self):
-        token = setup.plan(self.root, 'test', self.updates)[3]['approval_token']
-        setup.save(self.root, 'test', self.updates, token)
+        updates = dict(self.updates, credential_source='process-env')
+        token = setup.plan(self.root, 'test', updates)[3]['approval_token']
+        setup.save(self.root, 'test', updates, token)
         with mock.patch.object(setup, 'WINDOWS', True), self.assertRaises(ValueError):
             setup.credentials(self.root, 'test')
         with self.assertRaises(ValueError):
