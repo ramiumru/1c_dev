@@ -13,6 +13,8 @@ other installed release is substituted. The chosen value is passed unchanged as 
 """
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 
 EXECUTABLES = ('1cv8.exe', '1cv8')
@@ -55,3 +57,50 @@ def _validate(value: str, source: str, db: dict, check_exists: bool = True) -> N
     if not path.is_file():
         raise ValueError(f'{label}: platform not found at {value!r}; '
                          'another installed release is NOT substituted automatically')
+
+
+_VERSION = r'\d+(?:\.\d+){1,3}'
+
+
+def read_dev_platform(path: Path) -> tuple[str, str]:
+    """Read only the platform settings, without expanding environment variables."""
+    settings = {}
+    for line in path.read_text(encoding='utf-8-sig', errors='replace').splitlines():
+        key, separator, value = line.partition('=')
+        if separator and key.strip() in ('PLATFORM_VERSION', 'PLATFORM_PATH'):
+            settings[key.strip()] = value.strip().strip('"').strip("'")
+    return settings.get('PLATFORM_VERSION', ''), settings.get('PLATFORM_PATH', '')
+
+
+def platform_version_warning(requested: str, path: str, label: str) -> str:
+    """Diagnose a mismatch for the standard <version>/bin/1cv8.exe layout."""
+    match = re.search(rf'(?:^|[\\/])({_VERSION})[\\/]bin(?:[\\/]1cv8(?:\.exe)?)?$',
+                      path, re.IGNORECASE)
+    if not re.fullmatch(_VERSION, requested) or not match:
+        return ''
+    actual = match[1]
+    if actual == requested or actual.startswith(requested + '.'):
+        return ''
+
+    best = None
+    for key in ('ProgramW6432', 'ProgramFiles', 'ProgramFiles(x86)'):
+        program_files = os.environ.get(key)
+        if not program_files:
+            continue
+        try:
+            for directory in (Path(program_files) / '1cv8').iterdir():
+                version = directory.name
+                if not re.fullmatch(_VERSION, version):
+                    continue
+                if version != requested and not version.startswith(requested + '.'):
+                    continue
+                executable = directory / 'bin' / '1cv8.exe'
+                if executable.is_file():
+                    candidate = tuple(map(int, version.split('.'))), executable
+                    if best is None or candidate[0] > best[0]:
+                        best = candidate
+        except OSError:
+            continue
+    hint = (f'Подходящая установленная сборка: {best[1]}' if best else
+            f'Подходящая сборка не найдена. Укажите установленный 1cv8.exe версии {requested}.')
+    return f'{label}: версия {actual} не соответствует PLATFORM_VERSION={requested}. {hint}'

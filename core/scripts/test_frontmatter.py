@@ -189,6 +189,30 @@ class FrontmatterTests(unittest.TestCase):
                     self.assertIn(f'PLATFORM_VERSION={requested}', settings)
                     self.assertIn(f'PLATFORM_PATH={platform}', settings)
 
+            target = root / '8.3.27'
+            dev_env = target / '.dev.env'
+            incorrect = program_files / '1cv8/8.5.1.1/bin/1cv8.exe'
+            dev_env.write_text(f'PLATFORM_VERSION=8.3.27\nPLATFORM_PATH={incorrect}\n', encoding='utf-8-sig')
+            before = dev_env.read_bytes()
+            update = subprocess.run(
+                [pwsh, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                 str(ROOT / 'install/install.ps1'), '-Tool', 'openworks', '-Target', str(target), '-Mode', 'update'],
+                cwd=ROOT, env=env, capture_output=True, text=True, encoding='utf-8', timeout=180,
+            )
+            self.assertEqual(update.returncode, 0, update.stdout + update.stderr)
+            self.assertIn('8.5.1.1 не соответствует PLATFORM_VERSION=8.3.27', update.stdout)
+            self.assertIn('8.3.27.10', update.stdout)
+            self.assertEqual(dev_env.read_bytes(), before)
+
+            diagnostic = subprocess.run(
+                [sys.executable, str(target / 'scripts/doctor.py'), '--root', str(target), '--no-network'],
+                cwd=target, env=env, capture_output=True, text=True, encoding='utf-8', timeout=30,
+            )
+            warning = '[WARN] PLATFORM_PATH: версия 8.5.1.1 не соответствует PLATFORM_VERSION=8.3.27.'
+            self.assertIn(warning, diagnostic.stdout)
+            self.assertIn(str(expected), diagnostic.stdout)
+            self.assertEqual(dev_env.read_bytes(), before)
+
     def test_real_installs_all_agents(self):
         pwsh = shutil.which('pwsh') or shutil.which('powershell')
         self.assertIsNotNone(pwsh, 'PowerShell required; installed-file tests must not silently skip')

@@ -459,11 +459,54 @@ if (-not (Test-Path $pilotControlDir)) {
     Write-Host "[5.5/8] pilot-control/ создан (для review.md, backup.md — read-only для агентов)"
 }
 
+function Find-InstalledPlatform([string]$requestedVersion) {
+    $detectedPath = ""
+    $bestVersion = $null
+    $platformRoots = @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) |
+        Where-Object { $_ } | Select-Object -Unique
+    foreach ($programFiles in $platformRoots) {
+        $baseDir = Join-Path $programFiles "1cv8"
+        if (-not (Test-Path -LiteralPath $baseDir -PathType Container)) { continue }
+        foreach ($candidate in (Get-ChildItem -LiteralPath $baseDir -Directory)) {
+            if ($requestedVersion -and $candidate.Name -ne $requestedVersion -and
+                -not $candidate.Name.StartsWith("$requestedVersion.")) { continue }
+            $version = $null
+            if (-not [version]::TryParse($candidate.Name, [ref]$version)) { continue }
+            if ($null -ne $bestVersion -and $version -le $bestVersion) { continue }
+            $exePath = Join-Path $candidate.FullName "bin/1cv8.exe"
+            if (Test-Path -LiteralPath $exePath -PathType Leaf) {
+                $detectedPath = $exePath
+                $bestVersion = $version
+            }
+        }
+    }
+    return $detectedPath
+}
+
 # --- 6. .dev.env ---
 Write-Host "[6/8] .dev.env -> параметры проекта"
 $devEnvPath = Join-Path $Target ".dev.env"
 if (Test-Path $devEnvPath) {
     Write-Host "[6/8] .dev.env уже существует — сохранён без изменений"
+    if ($Mode -eq "update") {
+        try {
+            $envContent = [System.IO.File]::ReadAllText($devEnvPath, [System.Text.Encoding]::UTF8)
+            $requestedVersion = if ($envContent -match '(?m)^\s*PLATFORM_VERSION\s*=([^\r\n]*)') { $Matches[1].Trim().Trim([char[]]@(34, 39)) }
+            $platformPath = if ($envContent -match '(?m)^\s*PLATFORM_PATH\s*=([^\r\n]*)') { $Matches[1].Trim().Trim([char[]]@(34, 39)) }
+            if ($requestedVersion -match '^\d+(\.\d+){1,3}$' -and
+                $platformPath -match '(?:^|[\\/])(\d+(?:\.\d+){1,3})[\\/]bin(?:[\\/]1cv8(?:\.exe)?)?$') {
+                $actualVersion = $Matches[1]
+                if ($actualVersion -ne $requestedVersion -and -not $actualVersion.StartsWith("$requestedVersion.")) {
+                    $matching = Find-InstalledPlatform $requestedVersion
+                    $hint = if ($matching) { "Подходящая установленная сборка: $matching" }
+                            else { "Подходящая сборка не найдена. Укажите установленный 1cv8.exe версии $requestedVersion." }
+                    Write-Warning "PLATFORM_PATH: версия $actualVersion не соответствует PLATFORM_VERSION=$requestedVersion. $hint .dev.env сохранён без изменений."
+                }
+            }
+        } catch {
+            Write-Warning "Не удалось сверить PLATFORM_PATH с PLATFORM_VERSION. Проверьте .dev.env вручную."
+        }
+    }
 } else {
     $envExample = "$repo\core\context\.dev.env.example"
     if (Test-Path $envExample) {
@@ -480,26 +523,7 @@ if (Test-Path $devEnvPath) {
         }
         if ($detectedVersion) { $envContent = $envContent -replace 'PLATFORM_VERSION=8.3.27', "PLATFORM_VERSION=$detectedVersion" }
         $requestedVersion = if ($envContent -match '(?m)^PLATFORM_VERSION=([^\r\n]*)') { $Matches[1].Trim() } else { '' }
-        $detectedPath = ""
-        $bestVersion = $null
-        $platformRoots = @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) |
-            Where-Object { $_ } | Select-Object -Unique
-        foreach ($programFiles in $platformRoots) {
-            $baseDir = Join-Path $programFiles "1cv8"
-            if (-not (Test-Path -LiteralPath $baseDir -PathType Container)) { continue }
-            foreach ($candidate in (Get-ChildItem -LiteralPath $baseDir -Directory)) {
-                if ($requestedVersion -and $candidate.Name -ne $requestedVersion -and
-                    -not $candidate.Name.StartsWith("$requestedVersion.")) { continue }
-                $version = $null
-                if (-not [version]::TryParse($candidate.Name, [ref]$version)) { continue }
-                if ($null -ne $bestVersion -and $version -le $bestVersion) { continue }
-                $exePath = Join-Path $candidate.FullName "bin/1cv8.exe"
-                if (Test-Path -LiteralPath $exePath -PathType Leaf) {
-                    $detectedPath = $exePath
-                    $bestVersion = $version
-                }
-            }
-        }
+        $detectedPath = Find-InstalledPlatform $requestedVersion
         if ($detectedPath) { $envContent = $envContent -replace 'PLATFORM_PATH=', "PLATFORM_PATH=$detectedPath" }
         $detectedPrefix = ""
         if (Test-Path $configExtXml) {
