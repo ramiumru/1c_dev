@@ -202,6 +202,8 @@ def doctor(root: Path, d: Doc, no_network: bool = False) -> None:
         p = root / rf
         if p.exists():
             d.ok(f"{rf}")
+        elif rf == "LICENSE" and not (root / "core" / "agents").is_dir():
+            d.info("LICENSE отсутствует (необязателен в установленном проекте)")
         else:
             # В установленной раскладке может не быть — warn, не err
             d.warn(f"{rf} не найден (создаётся install.ps1 при установке)")

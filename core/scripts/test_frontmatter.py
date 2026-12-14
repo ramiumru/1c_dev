@@ -211,6 +211,7 @@ class FrontmatterTests(unittest.TestCase):
             warning = '[WARN] PLATFORM_PATH: версия 8.5.1.1 не соответствует PLATFORM_VERSION=8.3.27.'
             self.assertIn(warning, diagnostic.stdout)
             self.assertIn(str(expected), diagnostic.stdout)
+            self.assertIn("[..]   LICENSE отсутствует (необязателен в установленном проекте)", diagnostic.stdout)
             self.assertEqual(dev_env.read_bytes(), before)
 
     def test_real_installs_all_agents(self):
