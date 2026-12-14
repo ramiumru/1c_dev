@@ -72,6 +72,9 @@ def _find_root(start: Path) -> Path:
     return SCRIPT_DIR.parent.parent
 
 
+from platform_path import platform_version_warning, read_dev_platform
+
+
 DEFAULT_ROOT = _find_root(SCRIPT_DIR)
 
 AGENTS = ["1c-do", "1c-analyst", "1c-developer", "1c-reviewer", "1c-applier", "1c-tools", "1c-git-reviewer", "1c-repository"]
@@ -199,6 +202,8 @@ def doctor(root: Path, d: Doc, no_network: bool = False) -> None:
         p = root / rf
         if p.exists():
             d.ok(f"{rf}")
+        elif rf == "LICENSE" and not (root / "core" / "agents").is_dir():
+            d.info("LICENSE отсутствует (необязателен в установленном проекте)")
         else:
             # В установленной раскладке может не быть — warn, не err
             d.warn(f"{rf} не найден (создаётся install.ps1 при установке)")
@@ -328,16 +333,15 @@ def doctor(root: Path, d: Doc, no_network: bool = False) -> None:
     dev_env_path = root / ".dev.env"
     if dev_env_path.exists():
         try:
-            env_text = dev_env_path.read_text(encoding="utf-8", errors="replace")
-            platform_path = ""
-            for line in env_text.splitlines():
-                if line.startswith("PLATFORM_PATH="):
-                    platform_path = line.split("=", 1)[1].strip()
+            requested_version, platform_path = read_dev_platform(dev_env_path)
             if platform_path:
-                if Path(platform_path).exists():
+                if (root / platform_path).exists():
                     d.ok(f"PLATFORM_PATH={platform_path} (1cv8.exe найден)")
                 else:
                     d.warn(f"PLATFORM_PATH={platform_path} (1cv8.exe не найден по указанному пути)")
+                warning = platform_version_warning(requested_version, platform_path, "PLATFORM_PATH")
+                if warning:
+                    d.warn(warning)
             else:
                 d.info("PLATFORM_PATH пуст — скиллы db-* используют автопоиск")
             d.ok(".dev.env найден")

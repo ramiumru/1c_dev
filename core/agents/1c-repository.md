@@ -77,6 +77,11 @@ distinct_fields и validation_regex задаёт private-слой. Следуй 
 `python scripts/repository_setup.py check|plan|save|credentials|credentials-status --db <id> ...`
 (либо подтверждённый `py -3`). Запускать из корня установленного workspace.
 Это локальная настройка, не операция 1С и не подтверждение привязки.
+Для пути с пробелами передавай флаг и значение отдельно:
+`python scripts/repository_setup.py plan --db erp-dev --v8path "C:\Program Files\1cv8\8.3.27.0000\bin\1cv8.exe"`.
+Кавычки ставь вокруг значения пути. Начало команды оставляй в форме
+`python scripts/repository_setup.py` или `py -3 scripts/repository_setup.py`.
+При `save` повтори тот же аргумент `--v8path`.
 
 1. check возвращает неполноту профиля и только факт наличия credentials в окружении.
 2. Недостающие значения запросить через 1c-do; не выдумывать адрес, путь платформы,

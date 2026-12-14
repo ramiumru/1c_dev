@@ -34,6 +34,33 @@ class SetupTests(unittest.TestCase):
     def write(self):
         self.path.write_bytes(b'\xef\xbb\xbf' + json.dumps(self.config, ensure_ascii=False, indent=2).replace('\n', '\r\n').encode())
 
+    def test_plan_warns_about_dev_env_path_and_version_without_changing_selection(self):
+        platform_paths = {}
+        for version in ('8.5.4.2072', '8.3.27.10'):
+            exe = self.root / '1cv8' / version / 'bin/1cv8.exe'
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+            platform_paths[version] = str(exe)
+        incorrect = platform_paths['8.5.4.2072']
+        correct = platform_paths['8.3.27.10']
+        env = self.root / '.dev.env'
+        env.write_text(f'PLATFORM_VERSION=8.3.27\nPLATFORM_PATH={incorrect}\n', encoding='utf-8-sig')
+        before = self.path.read_bytes()
+        with mock.patch.dict(os.environ, {'ProgramFiles': str(self.root), 'ProgramW6432': str(self.root)}):
+            report = setup.plan(self.root, 'test', dict(self.updates, v8path=incorrect))[3]
+        self.assertEqual(report['target']['v8path'], incorrect)
+        self.assertIn('PLATFORM_PATH из .dev.env', report['warnings'][0])
+        self.assertIn('8.5.4.2072 не соответствует PLATFORM_VERSION=8.3.27', report['warnings'][1])
+        self.assertIn(correct, report['warnings'][1])
+        self.assertEqual(self.path.read_bytes(), before)
+
+        report = setup.plan(self.root, 'test', dict(self.updates, v8path=correct))[3]
+        self.assertNotIn('warnings', report)
+        env.write_text(f'PLATFORM_VERSION=8.3.27\nPLATFORM_PATH="{correct}"\n', encoding='utf-8')
+        report = setup.plan(self.root, 'test', dict(self.updates, v8path=correct))[3]
+        self.assertEqual(len(report['warnings']), 1)
+        self.assertIn('PLATFORM_PATH из .dev.env', report['warnings'][0])
+
     def test_plan_is_readonly_and_defaults_do_not_grant_write(self):
         before = self.path.read_bytes()
         report = setup.plan(self.root, 'test', self.updates)[3]

@@ -18,6 +18,7 @@ import time
 import uuid
 from pathlib import Path
 import operator_confirm
+from platform_path import platform_version_warning, read_dev_platform
 from repository_support import validate_repository_address, refresh_repository_credentials, RESERVED_CREDENTIAL_ENV
 
 RESERVED_ENV = RESERVED_CREDENTIAL_ENV
@@ -209,6 +210,20 @@ def plan(root, db_id, updates):
               'target': target,
               'connection_checked': False, 'apply_permission_changed': False,
               'next': 'Confirm this exact plan before save; credentials are entered locally, never in chat.'}
+    try:
+        requested_version, dev_platform = read_dev_platform(root / '.dev.env')
+    except OSError:
+        requested_version, dev_platform = '', ''
+    v8path = target['v8path']
+    warnings = []
+    if dev_platform and Path(os.path.normpath(root / dev_platform)) == Path(os.path.normpath(v8path)):
+        warnings.append('v8path совпадает с PLATFORM_PATH из .dev.env. '
+                        'Сверьте версию платформы с версией сервера 1С.')
+    warning = platform_version_warning(requested_version, v8path, 'v8path')
+    if warning:
+        warnings.append(warning)
+    if warnings:
+        report['warnings'] = warnings
     return path, raw, payload, report
 
 

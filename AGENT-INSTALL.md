@@ -96,18 +96,25 @@ python "<корень-проекта>\scripts\validate.py"
 
 ### Шаг 1: Проверить .ai-rules.json
 
-Если в проекте есть `.ai-rules.json` — это уже установленная схема. Запусти update:
+Если в проекте есть `.ai-rules.json`, схема уже установлена. Сначала уточни
+способ предыдущей установки.
+
+- Для установки через корпоративную обёртку запусти обновление той же обёрткой
+  по инструкции организации. Она сама передаёт overlay установщику Harness.
+- Для прямой установки запусти `install.ps1 -Mode update`. Если исходная команда
+  содержала `-OverlayPath`, передай тот же путь при обновлении.
+
+Пример прямого обновления с overlay:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "<путь-к-harness>\install\install.ps1" -Tool <tool> -Target "<корень-проекта>" -Mode update
+powershell -NoProfile -ExecutionPolicy Bypass -File "<путь-к-harness>\install\install.ps1" -Tool <tool> -Target "<корень-проекта>" -Mode update -OverlayPath "<путь-к-overlay>"
 ```
 
-User-modified файлы (hash расходится) сохраняются. Для принудительной перезаписи — `-Force`.
-
-Если целевой проект был установлен с `-OverlayPath` — повторяй update с тем же
-`-OverlayPath`: base обновится, overlay накладывается заново и его override
-имеет приоритет. Без `-OverlayPath` при наличии `.install-manifest-overlay.json`
-установщик завершится ошибкой (явный контракт, не молчаливое расхождение).
+При прямом обновлении установки без overlay опусти `-OverlayPath`.
+Пользовательские изменения файлов сохраняются. Для принудительной перезаписи
+используется `-Force`. При обновлении с overlay базовые файлы обновляются,
+затем применяются его переопределения. Если есть `.install-manifest-overlay.json`,
+обновление через публичный скрипт требует `-OverlayPath`.
 
 ### Шаг 2: Проверить установку
 

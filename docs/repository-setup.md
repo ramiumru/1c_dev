@@ -29,10 +29,18 @@ python scripts/repository_setup.py check --db erp-dev
 переменных из действующего профиля, например `ONEC_REPOSITORY_USER` и
 `ONEC_REPOSITORY_PASSWORD`. Значения этих переменных в чат не передавайте.
 
-Подготовьте план с настоящими значениями вместо примеров:
+Передавайте флаг `--v8path` и его значение отдельными аргументами. Путь с пробелами
+заключайте в двойные кавычки. Начинайте команду с `python scripts/repository_setup.py`
+или `py -3 scripts/repository_setup.py`. При `save` повторите тот же аргумент.
+Путь к платформе обычно уже указан в `PLATFORM_PATH` файла `.dev.env`. Прежде чем
+передавать его как `--v8path`, сверьте сборку с `PLATFORM_VERSION` и версией сервера 1С.
+Если план содержит `warnings` о пути или версии, проверьте их до одобрения. Мастер
+использует переданный `--v8path` или существующий путь из профиля ИБ.
+
+Подставьте параметры своей установки в пример для OpenWork ниже.
 
 ```powershell
-python scripts/repository_setup.py plan --db erp-dev --v8path "C:\Program Files\1cv8\8.3.xx.xxxx\bin\1cv8.exe" --repository-path "tcp://repository-server/dev" --repository-environment dev --username-env ONEC_REPOSITORY_USER --password-env ONEC_REPOSITORY_PASSWORD --comment-policy-file ".kilo/context/projects/_corporate/repository-comment.json"
+python scripts/repository_setup.py plan --db erp-dev --v8path "C:\Program Files\1cv8\8.3.xx.xxxx\bin\1cv8.exe" --repository-path "tcp://repository-server/dev" --repository-environment dev --username-env ONEC_REPOSITORY_USER --password-env ONEC_REPOSITORY_PASSWORD --comment-policy-file ".opencode/context/projects/_corporate/repository-comment.json"
 ```
 
 Адрес хранилища может быть `tcp://...`, `http://...`, `https://...` либо абсолютным
@@ -42,8 +50,9 @@ python scripts/repository_setup.py plan --db erp-dev --v8path "C:\Program Files\
 обёртка применяют одну проверку URI. Проверка формата не доказывает доступность
 публикации или привязку базы; это проверяется отдельно.
 
-Для OpenWork/Claude/Codex путь политики берётся из их фактического установленного
-контекста. В публичном pet-проекте флаг политики необязателен. В корпоративном
+Для OpenWork путь политики берётся из `.opencode/context/projects/_corporate/`.
+Для Kilo используется `.kilo/context/projects/_corporate/`, для Claude и Codex —
+их фактический установленный контекст. В публичном pet-проекте флаг политики необязателен. В корпоративном
 проекте агент обязан взять корпоративную политику из контекста; неизвестный путь
 нужно уточнить. Флаг включает `comment_policy_required`; существующая политика
 сохраняется. Мастер не предоставляет команды отключения обязательной политики.
@@ -113,10 +122,12 @@ Windows-пользователь и доступный интерактивны�
 ## Проверка перед работой
 
 После `saved` повторите `check`. Если `check` подтвердил `credentials_available: true`,
-выполните read-only status/diff через safe_repository. Сохранение не проверяет соединение с 1С. Только пользователь
-подтверждает в Конфигураторе привязку именно этой ИБ к этому хранилищу. Разрешение
-записи включается отдельным согласованным планом `--allow-write yes`; окно credentials
-не выполняет lock/apply/commit и не меняет разрешения.
+выполните read-only status/diff через `safe_repository`. Сохранение профиля не проверяет
+соединение с 1С. Оператор лично сверяет привязку именно этой ИБ к хранилищу в
+Конфигураторе. Затем он в собственном терминале выполняет отдельный `plan` → одобрение →
+`save` с `--binding-confirmed yes` и, если нужна запись, `--allow-write yes`. При сохранении
+оператор вводит код подтверждения. Агент этот шаг не выполняет. Окно ввода учётных
+данных не меняет разрешений и не запускает операции с ИБ или хранилищем.
 
 Исходная задача продолжается с сохранённого состояния. Если prepare изменил файлы,
 реализация и ревью проверяются снова в необходимом объёме. Повторный apply для
