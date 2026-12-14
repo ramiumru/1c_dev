@@ -100,6 +100,8 @@ def cases(skills):
                       'python scripts/repository_setup.py check --db test',
                       'python scripts/repository_setup.py plan --db test --repository-path tcp://r/x --repository-environment dev',
                       'python scripts/repository_setup.py save --db test --repository-path tcp://r/x --approve abc',
+                      r'python scripts/repository_setup.py plan --db test --v8path "C:\Program Files\1cv8\8.3.27.0000\bin\1cv8.exe"',
+                      r'py -3 scripts/repository_setup.py save --db test --v8path "C:\Program Files\1cv8\8.3.27.0000\bin\1cv8.exe" --approve abc',
                       'python scripts/repository_setup.py credentials --db test'],
             'deny': common_negative + [
                 'python scripts/safe_repository.py --reconcile pilot-control/TASK-1/repository/r/receipt.json --reason "no designer alive"',

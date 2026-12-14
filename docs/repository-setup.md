@@ -29,7 +29,10 @@ python scripts/repository_setup.py check --db erp-dev
 переменных из действующего профиля, например `ONEC_REPOSITORY_USER` и
 `ONEC_REPOSITORY_PASSWORD`. Значения этих переменных в чат не передавайте.
 
-Подготовьте план с настоящими значениями вместо примеров:
+Передавайте флаг `--v8path` и его значение отдельными аргументами. Путь с пробелами
+заключайте в двойные кавычки. Начинайте команду с `python scripts/repository_setup.py`
+или `py -3 scripts/repository_setup.py`. При `save` повторите тот же аргумент.
+Подставьте параметры своей установки в пример ниже.
 
 ```powershell
 python scripts/repository_setup.py plan --db erp-dev --v8path "C:\Program Files\1cv8\8.3.xx.xxxx\bin\1cv8.exe" --repository-path "tcp://repository-server/dev" --repository-environment dev --username-env ONEC_REPOSITORY_USER --password-env ONEC_REPOSITORY_PASSWORD --comment-policy-file ".kilo/context/projects/_corporate/repository-comment.json"
