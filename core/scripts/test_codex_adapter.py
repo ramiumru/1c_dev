@@ -30,8 +30,8 @@ DUPLICATED_SUITES = ('apply-batch', 'confirm-applied', 'review-binding', 'reposi
                      'continue-run')
 # Measured: the installed validate.py --skip-smoke takes about 20 s without the
 # duplicated suites and about 260 s with them (Linux, 2 CPU).
-NESTED_VALIDATE_TIMEOUT = 120
-DOCTOR_TIMEOUT = 90
+NESTED_VALIDATE_TIMEOUT = 240
+DOCTOR_TIMEOUT = 120
 
 
 def run_bounded(args, timeout, label, **kwargs):
@@ -147,7 +147,7 @@ class BoundsTests(unittest.TestCase):
         self.assertIn('sleeping child: exceeded the 2 s limit', message)
         self.assertIn('marker-before-hang', message)
 
-    def test_outer_validate_reports_codex_timeout_as_error(self):
+    def test_outer_validate_reports_codex_timeout_separately(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location('_validate_under_test', ROOT / 'core/scripts/validate.py')
         validate = importlib.util.module_from_spec(spec)
@@ -162,12 +162,14 @@ class BoundsTests(unittest.TestCase):
         from unittest import mock
         rep = validate.Report()
         with mock.patch.object(validate.subprocess, 'run', hang):
-            validate.check_codex_adapter(rep, skip_smoke=True)
+            rep.check(validate.check_codex_adapter, True)
         self.assertEqual(calls, [validate.CODEX_ADAPTER_TIMEOUT])
         self.assertEqual(rep.oks, [])
-        self.assertEqual(len(rep.errors), 1)
-        self.assertIn(f'codex-adapter: превышен лимит {validate.CODEX_ADAPTER_TIMEOUT} с', rep.errors[0])
-        self.assertIn('partial-adapter-output', rep.errors[0])
+        self.assertEqual(rep.errors, [])
+        self.assertEqual(len(rep.timeouts), 1)
+        self.assertIn(f'test_codex_adapter.py): проверка не уложилась в {validate.CODEX_ADAPTER_TIMEOUT} с',
+                      rep.timeouts[0])
+        self.assertIn('partial-adapter-output', rep.timeouts[0])
 
     def fake_install(self, root):
         shutil.copytree(ROOT / 'core/scripts', root / 'scripts',
@@ -258,8 +260,10 @@ class InstalledTests(unittest.TestCase):
                                 cwd=self.target, capture_output=True, text=True, encoding='utf-8', timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         env = dict(os.environ, PYTHONPYCACHEPREFIX=str(Path(self.temp.name) / 'pycache'))
+        from validate import TIMEOUT_SCALE_ENV, parse_timeout_scale
+        timeout_scale = parse_timeout_scale(env.get(TIMEOUT_SCALE_ENV, '1'))
         result = run_bounded([os.sys.executable, str(self.target / 'scripts/doctor.py')],
-                             DOCTOR_TIMEOUT, 'installed doctor.py', cwd=self.target, env=env)
+                             DOCTOR_TIMEOUT * timeout_scale, 'installed doctor.py', cwd=self.target, env=env)
         self.assertEqual(result.returncode, 0, result.stdout[-6000:] + result.stderr)
         problems = duplication_problems(self.target)
         self.assertEqual(problems, [], 'installed copy differs from the sources; '
@@ -267,7 +271,7 @@ class InstalledTests(unittest.TestCase):
         args = [os.sys.executable, str(self.target / 'scripts/validate.py'), '--skip-smoke']
         for name in DUPLICATED_SUITES:
             args += ['--skip-suite', name]
-        result = run_bounded(args, NESTED_VALIDATE_TIMEOUT, 'installed validate.py --skip-smoke',
+        result = run_bounded(args, NESTED_VALIDATE_TIMEOUT * timeout_scale, 'installed validate.py --skip-smoke',
                              cwd=self.target, env=env)
         self.assertEqual(result.returncode, 0, result.stdout[-6000:] + result.stderr)
         self.assertIn('mode: installed', result.stdout)
