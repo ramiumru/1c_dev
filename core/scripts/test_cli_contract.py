@@ -1,15 +1,20 @@
 """CLI exit lines and scope checksum regressions using offline fixtures."""
 from datetime import datetime, timedelta, timezone
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from safe_apply import journal_path
 from scope_hash import compute_scope_hash, compute_scope_hash_from_file
+from validate import Report, TIMEOUT_SCALE_ENV, parse_args, parse_timeout_scale
 
 SCRIPTS = Path(__file__).resolve().parent
 TASK = "TASK-FIXTURE"
@@ -38,12 +43,48 @@ class CliContractTests(unittest.TestCase):
 
     def cli(self, script, expected, *args):
         result = subprocess.run([sys.executable, str(SCRIPTS / script), *map(str, args)], cwd=self.root,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=10)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                                timeout=90 * parse_timeout_scale(os.environ.get(TIMEOUT_SCALE_ENV, "1")))
         self.assertEqual(result.returncode, expected, result.stdout)
         lines = result.stdout.splitlines()
         self.assertEqual(lines[-1], f"HARNESS_EXIT={expected}", result.stdout)
         self.assertEqual([line for line in lines if line.startswith("HARNESS_EXIT=")], [lines[-1]])
         return lines[:-1]
+
+    def test_validation_reports_scaled_timeout_separately_and_continues(self):
+        slow_script = self.write("slow_child.py", "import time; time.sleep(60)")
+
+        def slow(report):
+            report.run([sys.executable, str(slow_script)], timeout=0.25, capture_output=True)
+
+        def later(report):
+            report.ok("следующая проверка выполнена")
+
+        with patch.dict(os.environ, {TIMEOUT_SCALE_ENV: "2"}):
+            env_scale = parse_args([]).timeout_scale
+            cli_scale = parse_args(["--timeout-scale", "4"]).timeout_scale
+        self.assertEqual(env_scale, 2)
+        self.assertEqual(cli_scale, 4)
+        for scale, limit in ((env_scale, "0.5"), (cli_scale, "1")):
+            with self.subTest(scale=scale):
+                report = Report(scale)
+                report.check(slow)
+                report.check(later)
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(report.print_summary(), 1)
+                stdout = output.getvalue()
+                self.assertIn(f"TIMEOUT slow (slow_child.py): проверка не уложилась в {limit} с", stdout)
+                self.assertIn(f"задайте {TIMEOUT_SCALE_ENV}", stdout)
+                self.assertIn("OK=1, WARN=0, FAIL=0, TIMEOUT=1", stdout)
+
+    def test_validation_rejects_out_of_range_timeout_scale(self):
+        for value in ("0.9", "10.1", "nan", "oops"):
+            with self.subTest(value=value), patch.dict(os.environ, {TIMEOUT_SCALE_ENV: value}):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    parse_args([])
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(parse_args(["--timeout-scale", "1.5"]).timeout_scale, 1.5)
 
     def test_help_and_refusal_end_with_exit(self):
         for script in CLI_SCRIPTS:

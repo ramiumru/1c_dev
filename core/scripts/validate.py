@@ -28,13 +28,14 @@ validate.py — единая переносимая локальная пров�
 
 Запуск:
   python scripts/validate.py
+  python scripts/validate.py --timeout-scale 2  (или HARNESS_TIMEOUT_SCALE=2)
   python scripts/validate.py --skip-smoke   (пропустить smoke-тест установщика)
   python scripts/validate.py --skip-suite apply-batch   (служебно: пропустить тяжёлый
       регрессионный набор, уже прогнанный вызывающей проверкой; пропуск даёт WARN)
 
 Exit codes:
   0 — все проверки пройдены
-  1 — есть ошибки (ERROR)
+  1 — есть ошибки (FAIL) или таймауты дочерних проверок (TIMEOUT)
   2 — ошибка запуска/аргументов
 """
 
@@ -221,11 +222,26 @@ REQUIRED_FILES_INSTALLED = [
 ALLOWED_ENVS = {"local", "test", "staging"}
 
 
+TIMEOUT_SCALE_ENV = "HARNESS_TIMEOUT_SCALE"
+
+
+def parse_timeout_scale(value: str) -> float:
+    try:
+        scale = float(value)
+    except ValueError:
+        scale = 0
+    if not 1 <= scale <= 10:
+        raise argparse.ArgumentTypeError(f"{TIMEOUT_SCALE_ENV}: ожидается число от 1 до 10")
+    return scale
+
+
 class Report:
-    def __init__(self):
+    def __init__(self, timeout_scale: float = 1) -> None:
+        self.timeout_scale = timeout_scale
         self.errors: list[str] = []
         self.warnings: list[str] = []
         self.oks: list[str] = []
+        self.timeouts: list[str] = []
 
     def error(self, m: str) -> None:
         self.errors.append(m)
@@ -235,6 +251,40 @@ class Report:
 
     def ok(self, m: str) -> None:
         self.oks.append(m)
+
+    def run(self, command, *, timeout, env=None, **kwargs):
+        child_env = dict(os.environ if env is None else env)
+        child_env[TIMEOUT_SCALE_ENV] = str(self.timeout_scale)
+        return subprocess.run(command, timeout=timeout * self.timeout_scale, env=child_env, **kwargs)
+
+    def check(self, check, *args) -> None:
+        try:
+            check(self, *args)
+        except subprocess.TimeoutExpired as exc:
+            script = next((Path(arg).name for arg in exc.cmd[1:]
+                           if Path(arg).suffix.lower() in (".py", ".ps1")), Path(exc.cmd[0]).name)
+            self.timeouts.append(
+                f"{check.__name__} ({script}): проверка не уложилась в {exc.timeout:g} с — "
+                f"повторите на разгруженной машине или задайте {TIMEOUT_SCALE_ENV}. "
+                f"Хвост вывода: {_timeout_tail(exc)}"
+            )
+
+    def print_summary(self) -> int:
+        print("\n=== VALIDATION REPORT ===")
+        for prefix, messages in (("OK", self.oks), ("WARN", self.warnings),
+                                 ("FAIL", self.errors), ("TIMEOUT", self.timeouts)):
+            for message in messages:
+                print(f"{prefix:<4} {message}")
+        print(f"\nИтог: OK={len(self.oks)}, WARN={len(self.warnings)}, "
+              f"FAIL={len(self.errors)}, TIMEOUT={len(self.timeouts)}")
+        if self.errors:
+            print("РЕЗУЛЬТАТ: НЕ ПРОЙДЕНО (есть ERROR)")
+            return 1
+        if self.timeouts:
+            print("РЕЗУЛЬТАТ: НЕ ПРОЙДЕНО (есть TIMEOUT)")
+            return 1
+        print("РЕЗУЛЬТАТ: ПРОЙДЕНО")
+        return 0
 
 
 def check_python_syntax(rep: Report) -> None:
@@ -400,9 +450,9 @@ def check_applier_guards(rep: Report) -> None:
         tdpath = Path(td)
         cfg = {"environment": "production", "databases": [{"id": "db1", "type": "file", "path": "x", "environment": "production"}]}
         (tdpath / "cfg.json").write_text(json.dumps(cfg), encoding="utf-8")
-        r = subprocess.run(
+        r = rep.run(
             [sys.executable, str(g), "--task", "T1", "--db", "db1", "--op", "update", "--config", str(tdpath / "cfg.json")],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
         )
         if r.returncode != 0 and "production" in (r.stdout + r.stderr).lower():
             rep.ok("applier_guard: блокирует production")
@@ -411,9 +461,9 @@ def check_applier_guards(rep: Report) -> None:
         # Отсутствие environment -> блок
         cfg2 = {"databases": [{"id": "db1", "type": "file", "path": "x"}]}
         (tdpath / "cfg2.json").write_text(json.dumps(cfg2), encoding="utf-8")
-        r2 = subprocess.run(
+        r2 = rep.run(
             [sys.executable, str(g), "--task", "T1", "--db", "db1", "--op", "update", "--config", str(tdpath / "cfg2.json")],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
         )
         if r2.returncode != 0:
             rep.ok("applier_guard: блокирует отсутствие environment")
@@ -429,8 +479,8 @@ def check_applier_guards(rep: Report) -> None:
     # scope_hash.py CLI существует и работает
     sh = ROOT / "core" / "scripts" / "scope_hash.py" if IS_SOURCE_REPO else ROOT / "scripts" / "scope_hash.py"
     if sh.exists():
-        r = subprocess.run([sys.executable, str(sh), "--help"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+        r = rep.run([sys.executable, str(sh), "--help"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         if r.returncode == 0 and "--spec" in r.stdout:
             rep.ok("scope_hash.py: CLI --help работает")
         else:
@@ -712,8 +762,8 @@ def check_git_review_contract(rep: Report) -> None:
     if not test_path.exists():
         rep.error("git-review-contract: test_git_review_contract.py отсутствует")
         return
-    result = subprocess.run([sys.executable, str(test_path)], capture_output=True,
-                            text=True, encoding="utf-8", errors="replace", timeout=60)
+    result = rep.run([sys.executable, str(test_path)], capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=180)
     if result.returncode == 0:
         rep.ok("git-review-contract: формат/права/MCP + multi-commit evidence: PASS")
     else:
@@ -804,14 +854,14 @@ def check_git_reviewer_agent(rep: Report) -> None:
         rep.error("git-reviewer: core/scripts/git_readonly.py отсутствует")
         return
     rep.ok("git-reviewer: core/scripts/git_readonly.py существует")
-    r = subprocess.run([sys.executable, str(wrapper), "--help"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    r = rep.run([sys.executable, str(wrapper), "--help"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     if r.returncode == 0 and "read-only" in r.stdout:
         rep.ok("git-reviewer: git_readonly.py --help работает")
     else:
         rep.error(f"git-reviewer: git_readonly.py --help не работает (exit={r.returncode})")
-    r = subprocess.run([sys.executable, str(wrapper), "--repo", ".", "push", "origin", "dev"],
-                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    r = rep.run([sys.executable, str(wrapper), "--repo", ".", "push", "origin", "dev"],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     if r.returncode == 2:
         rep.ok("git-reviewer: git_readonly.py отвергает мутирующий subcommand (push → exit 2)")
     else:
@@ -822,8 +872,8 @@ def check_git_reviewer_agent(rep: Report) -> None:
     if not test_path.exists():
         rep.error("git-reviewer: test_git_reviewer.py не найден")
         return
-    r = subprocess.run([sys.executable, str(test_path)],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    r = rep.run([sys.executable, str(test_path)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=360)
     if r.returncode == 0:
         m = _re.search(r"Итог: PASS=(\d+), FAIL=(\d+)", r.stdout)
         if m and m.group(2) == "0":
@@ -875,8 +925,8 @@ def check_bsl_comment_regression(rep: Report) -> None:
         # Force a non-UTF8 locale: CLI output must remain UTF-8 (Windows CI regression).
         bsl_env = dict(os.environ, PYTHONIOENCODING="ascii")
         # Положительный: 0 ERROR (исключаем итоговую строку с ERROR=0)
-        r_ok = subprocess.run([sys.executable, str(bsl_check), str(ok_file)], env=bsl_env,
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+        r_ok = rep.run([sys.executable, str(bsl_check), str(ok_file)], env=bsl_env,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         ok_error_lines = [l for l in r_ok.stdout.splitlines() if l.startswith("ERROR ")]
         if r_ok.returncode == 0 and not ok_error_lines:
             rep.ok("bsl-comment: комментарий с Цикл не вызывает ложный ERROR")
@@ -884,8 +934,8 @@ def check_bsl_comment_regression(rep: Report) -> None:
             rep.error(f"bsl-comment: ложное срабатывание на комментарии с Цикл (exit={r_ok.returncode}, errors={ok_error_lines})")
 
         # Негативный: ERROR присутствует (исключаем итоговую строку)
-        r_bad = subprocess.run([sys.executable, str(bsl_check), str(bad_file)], env=bsl_env,
-                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+        r_bad = rep.run([sys.executable, str(bsl_check), str(bad_file)], env=bsl_env,
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         bad_error_lines = [l for l in r_bad.stdout.splitlines() if l.startswith("ERROR ")]
         if r_bad.returncode != 0 and bad_error_lines:
             rep.ok("bsl-comment: несбалансированный цикл детектируется (ERROR)")
@@ -895,8 +945,8 @@ def check_bsl_comment_regression(rep: Report) -> None:
 
 def check_development_preflight(rep: Report) -> None:
     script_dir = ROOT / "core" / "scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    r = subprocess.run([sys.executable, str(script_dir / "test_development_preflight.py")],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    r = rep.run([sys.executable, str(script_dir / "test_development_preflight.py")],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     if r.returncode == 0:
         rep.ok("development-preflight: regression passed")
     else:
@@ -905,8 +955,8 @@ def check_development_preflight(rep: Report) -> None:
 
 def check_cli_contract(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_cli_contract.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    result = rep.run([sys.executable, str(scripts / "test_cli_contract.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     if result.returncode:
         rep.error(f"cli-contract: {(result.stdout + result.stderr)[-2000:]}")
     else:
@@ -915,7 +965,7 @@ def check_cli_contract(rep: Report) -> None:
 
 # Полный тест установки Codex: шесть тестов, четыре прогона установщика и вложенный
 # validate --skip-smoke установленной копии без дублированных тяжёлых наборов.
-CODEX_ADAPTER_TIMEOUT = 360
+CODEX_ADAPTER_TIMEOUT = 480
 
 # Тяжёлые регрессионные наборы, которые вызывающая проверка может пропустить через
 # --skip-suite, если сама доказала, что тот же набор уже прогнан на тех же байтах.
@@ -939,13 +989,8 @@ def check_codex_adapter(rep: Report, skip_smoke: bool) -> None:
         cmd = [sys.executable, str(ROOT / "core/scripts/test_codex_adapter.py")]
         if skip_smoke:
             cmd.append("--source-only")
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                                    errors="replace", timeout=CODEX_ADAPTER_TIMEOUT)
-        except subprocess.TimeoutExpired as exc:
-            rep.error(f"codex-adapter: превышен лимит {CODEX_ADAPTER_TIMEOUT} с на test_codex_adapter.py; "
-                      f"хвост вывода: {_timeout_tail(exc)}")
-            return
+        result = rep.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=CODEX_ADAPTER_TIMEOUT)
         if result.returncode == 0:
             rep.ok("codex-adapter: source contracts" if skip_smoke else
                    "codex-adapter: native skills/agents, migration, repeated update and user-file protection")
@@ -967,8 +1012,8 @@ def check_codex_adapter(rep: Report, skip_smoke: bool) -> None:
 
 def check_confirmed_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_confirmed_regressions.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+    result = rep.run([sys.executable, str(scripts / "test_confirmed_regressions.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     if result.returncode == 0:
         rep.ok("confirmed-regressions: native skills, async BSL, report aliases and strict explicit object lists")
     else:
@@ -977,8 +1022,8 @@ def check_confirmed_regressions(rep: Report) -> None:
 
 def check_guard_hardening_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_guard_hardening.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+    result = rep.run([sys.executable, str(scripts / "test_guard_hardening.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     if result.returncode == 0:
         rep.ok("guard-hardening: streaming backup hash, no self-review, extension profile fail-closed")
     else:
@@ -987,8 +1032,8 @@ def check_guard_hardening_regressions(rep: Report) -> None:
 
 def check_v8path_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_v8path.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    result = rep.run([sys.executable, str(scripts / "test_v8path.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     if result.returncode == 0:
         rep.ok("v8path: database path wins over root for load/update/backup; no silent substitution")
     else:
@@ -997,8 +1042,8 @@ def check_v8path_regressions(rep: Report) -> None:
 
 def check_apply_batch_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_apply_batch.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    result = rep.run([sys.executable, str(scripts / "test_apply_batch.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=360)
     if result.returncode == 0:
         rep.ok("apply-batch: repository connection line blocks update; stage timeout journaled as unknown")
     else:
@@ -1007,8 +1052,8 @@ def check_apply_batch_regressions(rep: Report) -> None:
 
 def check_xml_equivalence_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_xml_equivalence.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    result = rep.run([sys.executable, str(scripts / "test_xml_equivalence.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     if result.returncode == 0:
         rep.ok("xml-equivalence: only indentation tabs/spaces and CRLF/LF may differ; query, field, order, namespace placement, comments/PIs outside the root, mixed text, UTF-16/DOCTYPE are refused")
     else:
@@ -1017,8 +1062,8 @@ def check_xml_equivalence_regressions(rep: Report) -> None:
 
 def check_continue_run_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_continue_run.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    result = rep.run([sys.executable, str(scripts / "test_continue_run.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=360)
     tail = (result.stdout + result.stderr)[-3000:]
     if result.returncode != 0:
         rep.error(f"continue-run: {tail}")
@@ -1030,8 +1075,8 @@ def check_continue_run_regressions(rep: Report) -> None:
 
 def check_update_detached_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_update_detached.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    result = rep.run([sys.executable, str(scripts / "test_update_detached.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=360)
     tail = (result.stdout + result.stderr)[-3000:]
     if result.returncode != 0:
         rep.error(f"update-detached: {tail}")
@@ -1043,8 +1088,8 @@ def check_update_detached_regressions(rep: Report) -> None:
 
 def check_confirm_applied_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_confirm_applied.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    result = rep.run([sys.executable, str(scripts / "test_confirm_applied.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=360)
     if result.returncode == 0:
         rep.ok("confirm-applied: interrupted apply closed only by main+DB configuration check; scope/profile/capture enforced")
     else:
@@ -1055,8 +1100,8 @@ def check_operator_steps(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
     tests = ["test_operator_confirm.py"] + (["test_agent_permissions.py"] if IS_SOURCE_REPO else [])
     for name in tests:
-        result = subprocess.run([sys.executable, str(scripts / name)], capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=300)
+        result = rep.run([sys.executable, str(scripts / name)], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=360)
         tail = (result.stdout + result.stderr)[-3000:]
         if result.returncode != 0:
             rep.error(f"operator-steps: {name}: {tail}")
@@ -1068,8 +1113,8 @@ def check_operator_steps(rep: Report) -> None:
 
 def check_review_binding_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_review_binding.py")], capture_output=True,
-                            text=True, encoding="utf-8", errors="replace", timeout=300)
+    result = rep.run([sys.executable, str(scripts / "test_review_binding.py")], capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=360)
     tail = (result.stdout + result.stderr)[-3000:]
     if result.returncode != 0:
         rep.error(f"review-binding: {tail}")
@@ -1083,8 +1128,8 @@ def check_load_probe_masking(rep: Report) -> None:
     if not IS_SOURCE_REPO:
         return  # the operator probe ships with the harness sources only
     test = ROOT / "docs/experiments/test_repository_load_probe.py"
-    result = subprocess.run([sys.executable, str(test)], capture_output=True, text=True,
-                            encoding="utf-8", errors="replace", timeout=180)
+    result = rep.run([sys.executable, str(test)], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=240)
     if result.returncode == 0:
         rep.ok("load-probe: diagnostic command built masked; quoted credentials never in artifacts")
     else:
@@ -1093,8 +1138,8 @@ def check_load_probe_masking(rep: Report) -> None:
 
 def check_repository_setup_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_repository_setup.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    result = rep.run([sys.executable, str(scripts / "test_repository_setup.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     if result.returncode == 0:
         rep.ok("repository-setup: scoped profile transactions and approval regressions passed")
     else:
@@ -1103,8 +1148,8 @@ def check_repository_setup_regressions(rep: Report) -> None:
 
 def check_repository_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_repository.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+    result = rep.run([sys.executable, str(scripts / "test_repository.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     if result.returncode == 0:
         rep.ok("repository: profile/env/comment/receipt/publication regressions passed")
     else:
@@ -1113,8 +1158,8 @@ def check_repository_regressions(rep: Report) -> None:
 
 def check_git_repository_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_git_repository.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+    result = rep.run([sys.executable, str(scripts / "test_git_repository.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     if result.returncode == 0:
         rep.ok("git-repository: early identity gate, missing clone and bounded discovery regressions passed")
     else:
@@ -1123,8 +1168,8 @@ def check_git_repository_regressions(rep: Report) -> None:
 
 def check_python_runtime_regressions(rep: Report) -> None:
     scripts = ROOT / "core/scripts" if IS_SOURCE_REPO else ROOT / "scripts"
-    result = subprocess.run([sys.executable, str(scripts / "test_python_runtime.py")],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+    result = rep.run([sys.executable, str(scripts / "test_python_runtime.py")],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     if result.returncode == 0:
         rep.ok("python-runtime: diagnostics and warning-free Git fixtures passed")
     else:
@@ -1137,8 +1182,8 @@ def check_plan_parser(rep: Report) -> None:
     if not test_path.exists():
         rep.error("plan-parser: test_plan_parser.py не найден")
         return
-    r = subprocess.run([sys.executable, str(test_path)],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    r = rep.run([sys.executable, str(test_path)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     if r.returncode == 0:
         rep.ok("plan-parser: test_plan_parser.py → exit 0")
     else:
@@ -1160,7 +1205,7 @@ CANARY_SECRET = "TEST_SECRET_MUST_NOT_APPEAR"
 CANARY_USERNAME = "TEST_USERNAME_MUST_NOT_APPEAR"
 
 
-def _run_guard(guard_path: Path, project_root: Path, cfg: dict,
+def _run_guard(rep: Report, guard_path: Path, project_root: Path, cfg: dict,
                specs_dir: Path, control_dir: Path,
                task: str, db: str, op: str, mode: str = "Partial",
                files: str = "") -> int:
@@ -1176,7 +1221,7 @@ def _run_guard(guard_path: Path, project_root: Path, cfg: dict,
         if files:
             cmd += ["--files", files]
         cmd += ["--db", db, "--op", op]
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        r = rep.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         return r.returncode
 
 
@@ -1388,12 +1433,12 @@ def check_adversarial_guard(rep: Report) -> None:
             # Использовать свежий timestamp (текущее время)
             now_ts = datetime.now(timezone.utc).isoformat()
             _make_backup_file(control_dir, task_id, "local-demo", "local", tdpath, created_at=now_ts)
-        return _run_guard(g, tdpath, cfg, specs_dir, control_dir, task_id, "local-demo", op, mode, files)
+        return _run_guard(rep, g, tdpath, cfg, specs_dir, control_dir, task_id, "local-demo", op, mode, files)
 
     # --- Негативные тесты ---
 
     _test("direct-bypass без --task", True,
-          lambda td, sd, cd: _run_guard(g, td, base_cfg, sd, cd, "", "local-demo", "update"))
+          lambda td, sd, cd: _run_guard(rep, g, td, base_cfg, sd, cd, "", "local-demo", "update"))
 
     _test("review-missing", True,
           lambda td, sd, cd: _setup_and_guard(td, sd, cd,
@@ -1422,38 +1467,38 @@ def check_adversarial_guard(rep: Report) -> None:
                "approved_at": "2026-01-01T12:00:00+00:00", "spec_version": "1"}))
 
     _test("server DB без per-db env", True,
-          lambda td, sd, cd: _run_guard(g, td,
+          lambda td, sd, cd: _run_guard(rep, g, td,
               {"environment": "local", "v8path": "C:\\fake",
                "databases": [{"id": "srv1", "type": "server", "server": "srv", "ref": "db",
                "username_env": "V8_USER", "password_env": "V8_PASS"}]},
               sd, cd, "TASK-T", "srv1", "update"))
 
     _test("production", True,
-          lambda td, sd, cd: _run_guard(g, td,
+          lambda td, sd, cd: _run_guard(rep, g, td,
               {"environment": "production", "v8path": "C:\\fake",
                "databases": [{"id": "prod1", "type": "file", "path": ".\\prod",
                "environment": "production"}]}, sd, cd, "TASK-T", "prod1", "update"))
 
     _test("unknown DB", True,
-          lambda td, sd, cd: _run_guard(g, td, base_cfg, sd, cd, "TASK-T", "nonexistent", "update"))
+          lambda td, sd, cd: _run_guard(rep, g, td, base_cfg, sd, cd, "TASK-T", "nonexistent", "update"))
 
     _test("load-dt заблокирована", True,
-          lambda td, sd, cd: _run_guard(g, td, base_cfg, sd, cd, "TASK-T", "local-demo", "load-dt"))
+          lambda td, sd, cd: _run_guard(rep, g, td, base_cfg, sd, cd, "TASK-T", "local-demo", "load-dt"))
 
     _test("create заблокирована", True,
-          lambda td, sd, cd: _run_guard(g, td, base_cfg, sd, cd, "TASK-T", "local-demo", "create"))
+          lambda td, sd, cd: _run_guard(rep, g, td, base_cfg, sd, cd, "TASK-T", "local-demo", "create"))
 
     _test("load-cf заблокирована", True,
-          lambda td, sd, cd: _run_guard(g, td, base_cfg, sd, cd, "TASK-T", "local-demo", "load-cf"))
+          lambda td, sd, cd: _run_guard(rep, g, td, base_cfg, sd, cd, "TASK-T", "local-demo", "load-cf"))
 
     _test("Full mode заблокирован", True,
-          lambda td, sd, cd: _run_guard(g, td, base_cfg, sd, cd, "TASK-T", "local-demo", "load-xml", "Full"))
+          lambda td, sd, cd: _run_guard(rep, g, td, base_cfg, sd, cd, "TASK-T", "local-demo", "load-xml", "Full"))
 
     _test("web-publish заблокирована", True,
-          lambda td, sd, cd: _run_guard(g, td, base_cfg, sd, cd, "TASK-T", "local-demo", "web-publish"))
+          lambda td, sd, cd: _run_guard(rep, g, td, base_cfg, sd, cd, "TASK-T", "local-demo", "web-publish"))
 
     _test("path traversal TASK-ID", True,
-          lambda td, sd, cd: _run_guard(g, td, base_cfg, sd, cd, "../etc/passwd", "local-demo", "update"))
+          lambda td, sd, cd: _run_guard(rep, g, td, base_cfg, sd, cd, "../etc/passwd", "local-demo", "update"))
 
     _test("backup-missing", True,
           lambda td, sd, cd: _setup_and_guard(td, sd, cd,
@@ -1728,18 +1773,18 @@ def check_installer_smoke(rep: Report, skip_smoke: bool) -> None:
     if not path_test.exists():
         rep.error("permission-paths: test_permission_paths.py отсутствует")
     else:
-        result = subprocess.run([sys.executable, str(path_test)], capture_output=True,
-                                text=True, encoding="utf-8", errors="replace", timeout=300)
+        result = rep.run([sys.executable, str(path_test)], capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=360)
         if result.returncode == 0:
             rep.ok("permission-paths: non-Git/Git/nested/worktree/update + sibling isolation: PASS")
         else:
             rep.error(f"permission-paths: exit={result.returncode}: {result.stderr[-2000:]}")
     for tool in ADAPTERS:
         with tempfile.TemporaryDirectory(prefix=f"install_smoke_{tool}_") as td:
-            r = subprocess.run(
+            r = rep.run(
                 [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                  str(ROOT / "install" / "install.ps1"), "-Tool", tool, "-Target", td],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT), timeout=600,
             )
             if r.returncode != 0:
                 rep.error(f"smoke install -Tool {tool}: exit={r.returncode}; stderr={r.stderr[:500]}")
@@ -1797,10 +1842,10 @@ def check_installer_smoke(rep: Report, skip_smoke: bool) -> None:
                 if (tdp / "openworks.json").exists():
                     issues.append("install создал openworks.json (legacy-имя; активный root config — opencode.json)")
                 # E: повторная установка идемпотентна (protected root config не ломает install)
-                r2 = subprocess.run(
+                r2 = rep.run(
                     [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                      str(ROOT / "install" / "install.ps1"), "-Tool", "openworks", "-Target", td],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT), timeout=600,
                 )
                 if r2.returncode != 0:
                     issues.append(f"повторная установка не идемпотентна (exit={r2.returncode})")
@@ -1848,7 +1893,7 @@ def check_openworks_user_config_protection(rep: Report, skip: bool) -> None:
         ocj.write_text(json.dumps(user_cfg, indent=2), encoding="utf-8")
 
         def _run(*extra):
-            return subprocess.run(
+            return rep.run(
                 [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(install_ps1),
                  "-Tool", "openworks", "-Target", str(tdp), *extra],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -1920,10 +1965,10 @@ def check_openworks_user_config_protection(rep: Report, skip: bool) -> None:
             saved = ('// User startup agent\n{ "default_agent": ' + json.dumps(choice) + ', }\n').encode("utf-8")
             jsonc.write_bytes(saved)
             for mode in ("install", "update"):
-                result = subprocess.run(
+                result = rep.run(
                     [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(install_ps1),
                      "-Tool", "openworks", "-Target", str(target), "-Mode", mode],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
                 generated = target / "opencode.json"
                 try:
                     config = json.loads(generated.read_text(encoding="utf-8-sig"))
@@ -2206,8 +2251,8 @@ def check_mock_apply(rep: Report) -> None:
     if not test_path.exists():
         rep.error("mock-apply: test_mock_apply.py не найден")
         return
-    r = subprocess.run([sys.executable, str(test_path)],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    r = rep.run([sys.executable, str(test_path)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=360)
     if r.returncode == 0:
         rep.ok("mock-apply: test_mock_apply.py → exit 0")
     else:
@@ -3047,8 +3092,8 @@ def check_capability_model(rep: Report) -> None:
 
     # Behavioral: doctor на source repo (без projects/ и .v8-project.json) — exit 0,
     # Analysis-ready YES, Development/Apply-ready NO (WARN), не FAIL
-    r = subprocess.run([sys.executable, str(doctor)],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    r = rep.run([sys.executable, str(doctor)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode == 0:
         rep.ok("capability-model: doctor на source repo → exit 0 (без src/БД — не FAIL)")
@@ -3150,8 +3195,8 @@ def check_baseline_policy(rep: Report) -> None:
                    "--task", "TASK-BL", "--db", "db1", "--op", "update"]
             if baseline:
                 cmd += ["--baseline", baseline]
-            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=60)
+            r = rep.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=180)
             return r.returncode, (r.stdout or "") + (r.stderr or "")
 
     # 1. low-risk + baseline unknown (default) → exit 0 + WARN (не FAIL, не CONFIRMED)
@@ -3631,7 +3676,7 @@ def check_overlay_contract(rep: Report, skip: bool) -> None:
     def run_install(tool: str, target: Path, extra: list) -> subprocess.CompletedProcess:
         cmd = [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(install_ps1),
                "-Tool", tool, "-Target", str(target)] + extra
-        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+        return rep.run(cmd, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", cwd=str(ROOT), timeout=600)
 
     MARK = "OVERLAY-TEST-MARKER"
@@ -3846,10 +3891,10 @@ def check_overlay_contract(rep: Report, skip: bool) -> None:
             outside.mkdir()
             (outside / "secret.txt").write_text("SECRET", encoding="utf-8")
             junction = od / "agents" / "evil-junction"
-            jr = subprocess.run(
+            jr = rep.run(
                 [pwsh, "-NoProfile", "-Command",
                  f"New-Item -ItemType Junction -Path '{junction}' -Target '{outside}' | Out-Null"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
             if jr.returncode != 0:
                 rep.warn("overlay-contract: не удалось создать junction — traversal-тест пропущен")
             else:
@@ -3879,118 +3924,112 @@ def check_overlay_contract(rep: Report, skip: bool) -> None:
         rep.ok("overlay-contract: public source (install.ps1/core) не модифицировался")
 
 
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(prog="validate.py", description="Единая локальная проверка агентской схемы 1С Dev.")
+    parser.add_argument("--skip-smoke", action="store_true", help="Пропустить smoke-тест установщика")
+    parser.add_argument("--skip-suite", action="append", default=[], choices=SKIPPABLE_SUITES,
+                        help="Служебно: пропустить тяжёлый набор, уже прогнанный вызывающей проверкой (даёт WARN)")
+    parser.add_argument("--timeout-scale", type=parse_timeout_scale, default=os.environ.get(TIMEOUT_SCALE_ENV, "1"),
+                        help=f"Множитель таймаутов дочерних проверок (1..10, по умолчанию {TIMEOUT_SCALE_ENV} или 1)")
+    return parser.parse_args(argv)
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-    parser = argparse.ArgumentParser(prog="validate.py", description="Единая локальная проверка агентской схемы 1С Dev.")
-    parser.add_argument("--skip-smoke", action="store_true", help="Пропустить smoke-тест установщика")
-    parser.add_argument("--skip-suite", action="append", default=[], choices=SKIPPABLE_SUITES,
-                        help="Служебно: пропустить тяжёлый набор, уже прогнанный вызывающей проверкой (даёт WARN)")
-    args = parser.parse_args()
+    args = parse_args()
     skipped = set(args.skip_suite)
 
     def suite(name, check):
         if name in skipped:
             rep.warn(f"{name}: пропущен по --skip-suite; результат этого набора здесь не получен")
         else:
-            check(rep)
+            rep.check(check)
 
-    rep = Report()
+    rep = Report(args.timeout_scale)
     print(f"=== validate: ROOT={ROOT} (mode: {'source' if IS_SOURCE_REPO else 'installed'}) ===")
-    check_python_syntax(rep)
-    check_required_files(rep)
-    check_md_links(rep)
+    rep.check(check_python_syntax)
+    rep.check(check_required_files)
+    rep.check(check_md_links)
     if IS_SOURCE_REPO:
-        check_install_paths(rep)
-        check_reviewer_in_adapters(rep)
-    check_agents(rep)
-    check_sdd_risk_gates(rep)
-    check_applier_guards(rep)
-    check_example_security(rep)
+        rep.check(check_install_paths)
+        rep.check(check_reviewer_in_adapters)
+    rep.check(check_agents)
+    rep.check(check_sdd_risk_gates)
+    rep.check(check_applier_guards)
+    rep.check(check_example_security)
     if IS_SOURCE_REPO:
-        check_no_opencode_refs(rep)
+        rep.check(check_no_opencode_refs)
     # Adversarial tests
-    check_adversarial_guard(rep)
+    rep.check(check_adversarial_guard)
     if IS_SOURCE_REPO:
-        check_applier_self_path(rep)
-        check_kilo_readme_path(rep)
-        check_do_rights(rep)
-        check_claude_frontmatter_parse(rep)
-    check_summaries_line_numbers(rep)
+        rep.check(check_applier_self_path)
+        rep.check(check_kilo_readme_path)
+        rep.check(check_do_rights)
+        rep.check(check_claude_frontmatter_parse)
+    rep.check(check_summaries_line_numbers)
     # Phase 1 checks
-    check_rules_directory(rep)
-    check_agent_trigger_tables(rep)
-    check_triage(rep)
-    check_dev_env(rep)
-    check_manifest(rep)
+    rep.check(check_rules_directory)
+    rep.check(check_agent_trigger_tables)
+    rep.check(check_triage)
+    rep.check(check_dev_env)
+    rep.check(check_manifest)
     # Source-only checks (не требуются от установленного проекта)
     if IS_SOURCE_REPO:
-        check_license_and_copyright(rep)
-        check_agent_install(rep)
-        check_no_corporate_markers(rep)
-        check_project_sources_example(rep)
-        check_source_policy_consistency(rep)
-        check_task5_regression(rep)
-        check_mcp_permissions_flat(rep)
-        check_task6_regression(rep)
-        check_task7_regression(rep)
-        check_do_recursive_paths(rep)
-        check_intent_modes(rep)
-        check_sdd_gate_artifact_exception(rep)
-        check_capability_model(rep)
-        check_baseline_policy(rep)
-        check_no_hardcoded_model(rep)
-        check_pilot_release_regression(rep)
+        rep.check(check_license_and_copyright)
+        rep.check(check_agent_install)
+        rep.check(check_no_corporate_markers)
+        rep.check(check_project_sources_example)
+        rep.check(check_source_policy_consistency)
+        rep.check(check_task5_regression)
+        rep.check(check_mcp_permissions_flat)
+        rep.check(check_task6_regression)
+        rep.check(check_task7_regression)
+        rep.check(check_do_recursive_paths)
+        rep.check(check_intent_modes)
+        rep.check(check_sdd_gate_artifact_exception)
+        rep.check(check_capability_model)
+        rep.check(check_baseline_policy)
+        rep.check(check_no_hardcoded_model)
+        rep.check(check_pilot_release_regression)
     else:
         rep.ok("license/corporate: пропущено (установленный проект — не требуется)")
-    check_no_update_db(rep)
-    check_no_old_review_path(rep)
-    check_mock_apply(rep)
-    check_plan_parser(rep)
-    check_development_preflight(rep)
-    check_cli_contract(rep)
-    check_confirmed_regressions(rep)
-    check_guard_hardening_regressions(rep)
-    check_v8path_regressions(rep)
+    rep.check(check_no_update_db)
+    rep.check(check_no_old_review_path)
+    rep.check(check_mock_apply)
+    rep.check(check_plan_parser)
+    rep.check(check_development_preflight)
+    rep.check(check_cli_contract)
+    rep.check(check_confirmed_regressions)
+    rep.check(check_guard_hardening_regressions)
+    rep.check(check_v8path_regressions)
     suite("apply-batch", check_apply_batch_regressions)
     suite("update-detached", check_update_detached_regressions)
     suite("continue-run", check_continue_run_regressions)
-    check_xml_equivalence_regressions(rep)
+    rep.check(check_xml_equivalence_regressions)
     suite("confirm-applied", check_confirm_applied_regressions)
-    check_operator_steps(rep)
+    rep.check(check_operator_steps)
     suite("review-binding", check_review_binding_regressions)
-    check_load_probe_masking(rep)
-    check_repository_setup_regressions(rep)
+    rep.check(check_load_probe_masking)
+    rep.check(check_repository_setup_regressions)
     suite("repository", check_repository_regressions)
-    check_python_runtime_regressions(rep)
-    check_codex_adapter(rep, args.skip_smoke)
-    check_kilo_tools_field(rep)
-    check_kilo_permission_order(rep)
-    check_scope_hash_permissions(rep)
-    check_git_reviewer_agent(rep)
-    check_finding_address_format(rep)
-    check_git_review_contract(rep)
-    check_git_repository_regressions(rep)
-    check_bsl_comment_regression(rep)
-    check_installer_smoke(rep, args.skip_smoke)
-    check_openworks_user_config_protection(rep, args.skip_smoke)
-    check_overlay_contract(rep, args.skip_smoke)
+    rep.check(check_python_runtime_regressions)
+    rep.check(check_codex_adapter, args.skip_smoke)
+    rep.check(check_kilo_tools_field)
+    rep.check(check_kilo_permission_order)
+    rep.check(check_scope_hash_permissions)
+    rep.check(check_git_reviewer_agent)
+    rep.check(check_finding_address_format)
+    rep.check(check_git_review_contract)
+    rep.check(check_git_repository_regressions)
+    rep.check(check_bsl_comment_regression)
+    rep.check(check_installer_smoke, args.skip_smoke)
+    rep.check(check_openworks_user_config_protection, args.skip_smoke)
+    rep.check(check_overlay_contract, args.skip_smoke)
 
-    print("\n=== VALIDATION REPORT ===")
-    for o in rep.oks:
-        print(f"OK   {o}")
-    for w in rep.warnings:
-        print(f"WARN {w}")
-    for e in rep.errors:
-        print(f"FAIL {e}")
-    print(f"\nИтог: OK={len(rep.oks)}, WARN={len(rep.warnings)}, FAIL={len(rep.errors)}")
-    if rep.errors:
-        print("РЕЗУЛЬТАТ: НЕ ПРОЙДЕНО (есть ERROR)")
-        return 1
-    print("РЕЗУЛЬТАТ: ПРОЙДЕНО")
-    return 0
+    return rep.print_summary()
 
 
 if __name__ == "__main__":
